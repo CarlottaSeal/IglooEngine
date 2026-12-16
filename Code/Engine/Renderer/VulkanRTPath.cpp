@@ -32,7 +32,10 @@ void VulkanRTPath::Shutdown()
 {
     if (!m_device) return;
 
+    DestroyNeuralDenoiser();
     DestroyOutputImage();
+    if (m_rtQueries) vkDestroyQueryPool(m_device, m_rtQueries, nullptr);
+    m_rtQueries = VK_NULL_HANDLE;
 
     if (m_rtPipeline)     vkDestroyPipeline(m_device, m_rtPipeline, nullptr);
     if (m_pipelineLayout) vkDestroyPipelineLayout(m_device, m_pipelineLayout, nullptr);
@@ -96,23 +99,6 @@ void VulkanRTPath::Shutdown()
     m_reservoirMem  = VK_NULL_HANDLE;
     m_reservoirBuf2 = VK_NULL_HANDLE;
     m_reservoirMem2 = VK_NULL_HANDLE;
-
-    if (m_atrousPipeline)         vkDestroyPipeline(m_device, m_atrousPipeline, nullptr);
-    if (m_atrousPipelineLayout)   vkDestroyPipelineLayout(m_device, m_atrousPipelineLayout, nullptr);
-    if (m_atrousDescSetLayout)    vkDestroyDescriptorSetLayout(m_device, m_atrousDescSetLayout, nullptr);
-    if (m_atrousDescPool)         vkDestroyDescriptorPool(m_device, m_atrousDescPool, nullptr);
-    if (m_compositePipeline)      vkDestroyPipeline(m_device, m_compositePipeline, nullptr);
-    if (m_compositePipelineLayout)vkDestroyPipelineLayout(m_device, m_compositePipelineLayout, nullptr);
-    if (m_compositeDescSetLayout) vkDestroyDescriptorSetLayout(m_device, m_compositeDescSetLayout, nullptr);
-    if (m_compositeDescPool)      vkDestroyDescriptorPool(m_device, m_compositeDescPool, nullptr);
-    m_atrousPipeline           = VK_NULL_HANDLE;
-    m_atrousPipelineLayout     = VK_NULL_HANDLE;
-    m_atrousDescSetLayout      = VK_NULL_HANDLE;
-    m_atrousDescPool           = VK_NULL_HANDLE;
-    m_compositePipeline        = VK_NULL_HANDLE;
-    m_compositePipelineLayout  = VK_NULL_HANDLE;
-    m_compositeDescSetLayout   = VK_NULL_HANDLE;
-    m_compositeDescPool        = VK_NULL_HANDLE;
 
     if (m_oneShotPool) vkDestroyCommandPool(m_device, m_oneShotPool, nullptr);
     m_oneShotPool = VK_NULL_HANDLE;
@@ -398,9 +384,9 @@ void VulkanRTPath::CreateRTPipeline(const char* rgenSpvPath,
     // 3: VB, 4: IB, 5: matColors, 6: triMatIds,
     // 7: bindless textures, 8: matTexSlot, 9: uvCoords, 10: uvIndices,
     // 11: matNormalSlot, 12: lights, 13/14: reservoirs ping-pong,
-    // 15: TAA history, 16: albedo G-buffer, 17: SVGF moments,
-    // 18: per-pixel material id.
-    constexpr uint32_t kBindingCount = 20;
+    // 15: noisy demodulated light, 16: albedo G-buffer,
+    // 17: per-pixel material id, 18: depth.
+    constexpr uint32_t kBindingCount = 19;
     VkDescriptorSetLayoutBinding bindings[kBindingCount]{};
     bindings[0].binding         = 0;
     bindings[0].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -455,20 +441,12 @@ void VulkanRTPath::CreateRTPipeline(const char* rgenSpvPath,
                                  | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
                                  | VK_SHADER_STAGE_MISS_BIT_KHR;
 
-    // SVGF moments — closesthit accumulates M1/M2/historyLen, raygen reads
-    // the variance for atrous to consume.
+    // matId G-buffer (closesthit writes id+1, miss writes 0, raygen reads
+    // for reprojection-rejection on material boundaries).
     bindings[17].binding         = 17;
     bindings[17].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     bindings[17].descriptorCount = 1;
     bindings[17].stageFlags      = VK_SHADER_STAGE_RAYGEN_BIT_KHR
-                                 | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
-
-    // matId G-buffer (closesthit writes id+1, miss writes 0, raygen reads
-    // for reprojection-rejection on material boundaries).
-    bindings[18].binding         = 18;
-    bindings[18].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    bindings[18].descriptorCount = 1;
-    bindings[18].stageFlags      = VK_SHADER_STAGE_RAYGEN_BIT_KHR
                                  | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
                                  | VK_SHADER_STAGE_MISS_BIT_KHR;
 
@@ -476,10 +454,10 @@ void VulkanRTPath::CreateRTPipeline(const char* rgenSpvPath,
     // closesthit writes per-pixel clip-space depth from the hit position;
     // miss writes 1.0 (far plane). Consumed as depth attachment by the
     // RT-debug forward pass to occlude debug primitives behind RT scene.
-    bindings[19].binding         = 19;
-    bindings[19].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    bindings[19].descriptorCount = 1;
-    bindings[19].stageFlags      = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
+    bindings[18].binding         = 18;
+    bindings[18].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[18].descriptorCount = 1;
+    bindings[18].stageFlags      = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
                                  | VK_SHADER_STAGE_MISS_BIT_KHR;
 
     // Texture array slots may be unbound (Sponza has fewer than kMaxRTTextures);
@@ -1083,9 +1061,6 @@ void VulkanRTPath::UpdateDescriptors(const VulkanTLAS& tlas, const VulkanBLAS& g
         VkDescriptorImageInfo albedoInfo{};
         albedoInfo.imageView    = m_albedoImageView;
         albedoInfo.imageLayout  = VK_IMAGE_LAYOUT_GENERAL;
-        VkDescriptorImageInfo momentsInfo{};
-        momentsInfo.imageView   = m_momentsImageView;
-        momentsInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         VkDescriptorImageInfo matIdInfo{};
         matIdInfo.imageView     = m_matIdImageView;
         matIdInfo.imageLayout   = VK_IMAGE_LAYOUT_GENERAL;
@@ -1093,7 +1068,7 @@ void VulkanRTPath::UpdateDescriptors(const VulkanTLAS& tlas, const VulkanBLAS& g
         depthInfo.imageView     = m_depthImageView;
         depthInfo.imageLayout   = VK_IMAGE_LAYOUT_GENERAL;
 
-        VkWriteDescriptorSet extraWrites[13]{};
+        VkWriteDescriptorSet extraWrites[12]{};
         extraWrites[0].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         extraWrites[0].dstSet          = m_descriptorSet;
         extraWrites[0].dstBinding      = 7;
@@ -1169,23 +1144,16 @@ void VulkanRTPath::UpdateDescriptors(const VulkanTLAS& tlas, const VulkanBLAS& g
         extraWrites[10].dstBinding      = 17;
         extraWrites[10].descriptorCount = 1;
         extraWrites[10].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        extraWrites[10].pImageInfo      = &momentsInfo;
+        extraWrites[10].pImageInfo      = &matIdInfo;
 
         extraWrites[11].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         extraWrites[11].dstSet          = m_descriptorSet;
         extraWrites[11].dstBinding      = 18;
         extraWrites[11].descriptorCount = 1;
         extraWrites[11].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        extraWrites[11].pImageInfo      = &matIdInfo;
+        extraWrites[11].pImageInfo      = &depthInfo;
 
-        extraWrites[12].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        extraWrites[12].dstSet          = m_descriptorSet;
-        extraWrites[12].dstBinding      = 19;
-        extraWrites[12].descriptorCount = 1;
-        extraWrites[12].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        extraWrites[12].pImageInfo      = &depthInfo;
-
-        vkUpdateDescriptorSets(m_device, 13, extraWrites, 0, nullptr);
+        vkUpdateDescriptorSets(m_device, 12, extraWrites, 0, nullptr);
     }
 }
 
@@ -1199,6 +1167,7 @@ void VulkanRTPath::UpdateCameraVectors(const float eye[3],
                                        uint32_t numLights)
 {
     if (!m_cameraUBOMapped) return;
+    m_frameId = frameId;
     union { uint32_t u; float f; } u2f0, u2f1;
     u2f0.u = frameId   | 0x40000000u;
     u2f1.u = numLights | 0x40000000u;
@@ -1259,6 +1228,33 @@ void VulkanRTPath::RecreateOutput(uint32_t width, uint32_t height)
 
 void VulkanRTPath::TraceRays(VkCommandBuffer cmd, uint32_t width, uint32_t height)
 {
+    if (!m_rtQueries)
+    {
+        VkQueryPoolCreateInfo qpci{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        qpci.queryType  = VK_QUERY_TYPE_TIMESTAMP;
+        qpci.queryCount = 4;
+        vkCreateQueryPool(m_device, &qpci, nullptr, &m_rtQueries);
+        VkPhysicalDeviceProperties props;
+        vkGetPhysicalDeviceProperties(m_renderer->m_physicalDevice, &props);
+        m_timestampPeriodNs = props.limits.timestampPeriod;
+    }
+    // Same two-slot scheme as the denoiser: this slot was submitted two frames ago.
+    const uint32_t q = (m_rtFrame % 2) * 2;
+    if (m_rtFrame >= 2)
+    {
+        uint64_t r[4];
+        if (vkGetQueryPoolResults(m_device, m_rtQueries, q, 2, sizeof(r), r, 2 * sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == VK_SUCCESS
+            && r[1] && r[3])
+        {
+            float ms = (float)((double)(r[2] - r[0]) * m_timestampPeriodNs * 1e-6);
+            m_traceMs = m_traceMs == 0.f ? ms : 0.95f * m_traceMs + 0.05f * ms;
+        }
+    }
+    ++m_rtFrame;
+    vkCmdResetQueryPool(cmd, m_rtQueries, q, 2);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_rtQueries, q);
+
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, m_rtPipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
                             m_pipelineLayout, 0, 1, &m_descriptorSet, 0, nullptr);
@@ -1269,248 +1265,7 @@ void VulkanRTPath::TraceRays(VkCommandBuffer cmd, uint32_t width, uint32_t heigh
                                    &m_sbt.hitRegion,
                                    &m_sbt.callableRegion,
                                    width, height, 1);
-}
-
-// Push constants for atrous (must match GLSL):
-struct AtrousPushConstants {
-    int32_t  stride;
-    uint32_t frameId;
-};
-
-void VulkanRTPath::CreateDenoisePipelines(const char* atrousSpvPath, const char* compositeSpvPath)
-{
-    // ----- Atrous: 5 bindings -----
-    VkDescriptorSetLayoutBinding atrousBindings[5]{};
-    // 0: in image (rgba16f), 1: out image (rgba16f), 4: albedo (rgba8)
-    atrousBindings[0].binding         = 0;
-    atrousBindings[0].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    atrousBindings[0].descriptorCount = 1;
-    atrousBindings[0].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
-    atrousBindings[1].binding         = 1;
-    atrousBindings[1].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    atrousBindings[1].descriptorCount = 1;
-    atrousBindings[1].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
-    atrousBindings[2].binding         = 2;
-    atrousBindings[2].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    atrousBindings[2].descriptorCount = 1;
-    atrousBindings[2].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
-    atrousBindings[3].binding         = 3;
-    atrousBindings[3].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    atrousBindings[3].descriptorCount = 1;
-    atrousBindings[3].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
-    atrousBindings[4].binding         = 4;
-    atrousBindings[4].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    atrousBindings[4].descriptorCount = 1;
-    atrousBindings[4].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
-
-    VkDescriptorSetLayoutCreateInfo dslAtrous{};
-    dslAtrous.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslAtrous.bindingCount = 5;
-    dslAtrous.pBindings    = atrousBindings;
-    if (vkCreateDescriptorSetLayout(m_device, &dslAtrous, nullptr, &m_atrousDescSetLayout) != VK_SUCCESS)
-        ERROR_AND_DIE("VulkanRTPath::CreateDenoisePipelines: atrous DSL failed");
-
-    VkPushConstantRange pcAtrous{};
-    pcAtrous.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-    pcAtrous.offset     = 0;
-    pcAtrous.size       = sizeof(AtrousPushConstants);
-
-    VkPipelineLayoutCreateInfo plAtrous{};
-    plAtrous.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plAtrous.setLayoutCount         = 1;
-    plAtrous.pSetLayouts            = &m_atrousDescSetLayout;
-    plAtrous.pushConstantRangeCount = 1;
-    plAtrous.pPushConstantRanges    = &pcAtrous;
-    if (vkCreatePipelineLayout(m_device, &plAtrous, nullptr, &m_atrousPipelineLayout) != VK_SUCCESS)
-        ERROR_AND_DIE("VulkanRTPath::CreateDenoisePipelines: atrous pipelineLayout failed");
-
-    auto atrousSpv = LoadFile(atrousSpvPath);
-    VkShaderModule atrousMod = CreateShaderModuleFromSPV(m_device, atrousSpv);
-    VkComputePipelineCreateInfo cpAtrous{};
-    cpAtrous.sType        = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    cpAtrous.stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    cpAtrous.stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
-    cpAtrous.stage.module = atrousMod;
-    cpAtrous.stage.pName  = "main";
-    cpAtrous.layout       = m_atrousPipelineLayout;
-    if (vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &cpAtrous, nullptr, &m_atrousPipeline) != VK_SUCCESS)
-        ERROR_AND_DIE("VulkanRTPath::CreateDenoisePipelines: atrous compute pipeline failed");
-    vkDestroyShaderModule(m_device, atrousMod, nullptr);
-
-    // ----- Composite: 3 storage-image bindings -----
-    VkDescriptorSetLayoutBinding compBindings[3]{};
-    for (int i = 0; i < 3; ++i) {
-        compBindings[i].binding         = (uint32_t)i;
-        compBindings[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        compBindings[i].descriptorCount = 1;
-        compBindings[i].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
-    }
-    VkDescriptorSetLayoutCreateInfo dslComp{};
-    dslComp.sType        = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslComp.bindingCount = 3;
-    dslComp.pBindings    = compBindings;
-    if (vkCreateDescriptorSetLayout(m_device, &dslComp, nullptr, &m_compositeDescSetLayout) != VK_SUCCESS)
-        ERROR_AND_DIE("VulkanRTPath::CreateDenoisePipelines: composite DSL failed");
-
-    VkPipelineLayoutCreateInfo plComp{};
-    plComp.sType                  = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plComp.setLayoutCount         = 1;
-    plComp.pSetLayouts            = &m_compositeDescSetLayout;
-    if (vkCreatePipelineLayout(m_device, &plComp, nullptr, &m_compositePipelineLayout) != VK_SUCCESS)
-        ERROR_AND_DIE("VulkanRTPath::CreateDenoisePipelines: composite pipelineLayout failed");
-
-    auto compSpv = LoadFile(compositeSpvPath);
-    VkShaderModule compMod = CreateShaderModuleFromSPV(m_device, compSpv);
-    VkComputePipelineCreateInfo cpComp{};
-    cpComp.sType        = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    cpComp.stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    cpComp.stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
-    cpComp.stage.module = compMod;
-    cpComp.stage.pName  = "main";
-    cpComp.layout       = m_compositePipelineLayout;
-    if (vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &cpComp, nullptr, &m_compositePipeline) != VK_SUCCESS)
-        ERROR_AND_DIE("VulkanRTPath::CreateDenoisePipelines: composite compute pipeline failed");
-    vkDestroyShaderModule(m_device, compMod, nullptr);
-
-    // ----- Descriptor pools + sets -----
-    VkDescriptorPoolSize atrousPoolSizes[2]{};
-    atrousPoolSizes[0].type            = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    atrousPoolSizes[0].descriptorCount = 9;        // 3 sets × 3 image bindings
-    atrousPoolSizes[1].type            = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    atrousPoolSizes[1].descriptorCount = 6;        // 3 sets × 2 buffer bindings
-    VkDescriptorPoolCreateInfo atrousPoolCi{};
-    atrousPoolCi.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    atrousPoolCi.maxSets       = 3;
-    atrousPoolCi.poolSizeCount = 2;
-    atrousPoolCi.pPoolSizes    = atrousPoolSizes;
-    if (vkCreateDescriptorPool(m_device, &atrousPoolCi, nullptr, &m_atrousDescPool) != VK_SUCCESS)
-        ERROR_AND_DIE("VulkanRTPath::CreateDenoisePipelines: atrous pool failed");
-
-    VkDescriptorSetLayout atrousLayouts[3] = { m_atrousDescSetLayout, m_atrousDescSetLayout, m_atrousDescSetLayout };
-    VkDescriptorSetAllocateInfo atrousAlloc{};
-    atrousAlloc.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    atrousAlloc.descriptorPool     = m_atrousDescPool;
-    atrousAlloc.descriptorSetCount = 3;
-    atrousAlloc.pSetLayouts        = atrousLayouts;
-    VkDescriptorSet atrousSets[3];
-    if (vkAllocateDescriptorSets(m_device, &atrousAlloc, atrousSets) != VK_SUCCESS)
-        ERROR_AND_DIE("VulkanRTPath::CreateDenoisePipelines: atrous set alloc failed");
-    m_atrousSet_HtoPing    = atrousSets[0];
-    m_atrousSet_PingToPong = atrousSets[1];
-    m_atrousSet_PongToPing = atrousSets[2];
-
-    auto writeAtrousSet = [&](VkDescriptorSet set, VkImageView inV, VkImageView outV) {
-        VkDescriptorImageInfo inInfo  { VK_NULL_HANDLE, inV,  VK_IMAGE_LAYOUT_GENERAL };
-        VkDescriptorImageInfo outInfo { VK_NULL_HANDLE, outV, VK_IMAGE_LAYOUT_GENERAL };
-        VkDescriptorImageInfo albInfo { VK_NULL_HANDLE, m_albedoImageView, VK_IMAGE_LAYOUT_GENERAL };
-        VkDescriptorBufferInfo resAInfo{ m_reservoirBuf,  0, VK_WHOLE_SIZE };
-        VkDescriptorBufferInfo resBInfo{ m_reservoirBuf2, 0, VK_WHOLE_SIZE };
-
-        VkWriteDescriptorSet w[5]{};
-        w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[0].dstSet = set; w[0].dstBinding = 0;
-        w[0].descriptorCount = 1; w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; w[0].pImageInfo = &inInfo;
-        w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[1].dstSet = set; w[1].dstBinding = 1;
-        w[1].descriptorCount = 1; w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; w[1].pImageInfo = &outInfo;
-        w[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[2].dstSet = set; w[2].dstBinding = 2;
-        w[2].descriptorCount = 1; w[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[2].pBufferInfo = &resAInfo;
-        w[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[3].dstSet = set; w[3].dstBinding = 3;
-        w[3].descriptorCount = 1; w[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; w[3].pBufferInfo = &resBInfo;
-        w[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; w[4].dstSet = set; w[4].dstBinding = 4;
-        w[4].descriptorCount = 1; w[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; w[4].pImageInfo = &albInfo;
-        vkUpdateDescriptorSets(m_device, 5, w, 0, nullptr);
-    };
-    writeAtrousSet(m_atrousSet_HtoPing,    m_historyImageView, m_atrousPingView);
-    writeAtrousSet(m_atrousSet_PingToPong, m_atrousPingView,   m_atrousPongView);
-    writeAtrousSet(m_atrousSet_PongToPing, m_atrousPongView,   m_atrousPingView);
-
-    // Composite pool + set
-    VkDescriptorPoolSize compPoolSize{};
-    compPoolSize.type            = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-    compPoolSize.descriptorCount = 3;
-    VkDescriptorPoolCreateInfo compPoolCi{};
-    compPoolCi.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    compPoolCi.maxSets       = 1;
-    compPoolCi.poolSizeCount = 1;
-    compPoolCi.pPoolSizes    = &compPoolSize;
-    if (vkCreateDescriptorPool(m_device, &compPoolCi, nullptr, &m_compositeDescPool) != VK_SUCCESS)
-        ERROR_AND_DIE("VulkanRTPath::CreateDenoisePipelines: composite pool failed");
-
-    VkDescriptorSetAllocateInfo compAlloc{};
-    compAlloc.sType              = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    compAlloc.descriptorPool     = m_compositeDescPool;
-    compAlloc.descriptorSetCount = 1;
-    compAlloc.pSetLayouts        = &m_compositeDescSetLayout;
-    if (vkAllocateDescriptorSets(m_device, &compAlloc, &m_compositeSet) != VK_SUCCESS)
-        ERROR_AND_DIE("VulkanRTPath::CreateDenoisePipelines: composite set alloc failed");
-
-    // Composite reads from PING (final atrous output after 3 odd passes).
-    VkDescriptorImageInfo cFiltInfo  { VK_NULL_HANDLE, m_atrousPingView,  VK_IMAGE_LAYOUT_GENERAL };
-    VkDescriptorImageInfo cAlbInfo   { VK_NULL_HANDLE, m_albedoImageView, VK_IMAGE_LAYOUT_GENERAL };
-    VkDescriptorImageInfo cOutInfo   { VK_NULL_HANDLE, m_outputImageView, VK_IMAGE_LAYOUT_GENERAL };
-    VkWriteDescriptorSet cw[3]{};
-    cw[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; cw[0].dstSet = m_compositeSet; cw[0].dstBinding = 0;
-    cw[0].descriptorCount = 1; cw[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; cw[0].pImageInfo = &cFiltInfo;
-    cw[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; cw[1].dstSet = m_compositeSet; cw[1].dstBinding = 1;
-    cw[1].descriptorCount = 1; cw[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; cw[1].pImageInfo = &cAlbInfo;
-    cw[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; cw[2].dstSet = m_compositeSet; cw[2].dstBinding = 2;
-    cw[2].descriptorCount = 1; cw[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; cw[2].pImageInfo = &cOutInfo;
-    vkUpdateDescriptorSets(m_device, 3, cw, 0, nullptr);
-}
-
-void VulkanRTPath::RunDenoise(VkCommandBuffer cmd, uint32_t width, uint32_t height, uint32_t frameId)
-{
-    const uint32_t gx = (width  + 7) / 8;
-    const uint32_t gy = (height + 7) / 8;
-
-    auto computeBarrier = [&]() {
-        VkMemoryBarrier b{};
-        b.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 1, &b, 0, nullptr, 0, nullptr);
-    };
-
-    // RT writes to history → barrier before compute reads.
-    computeBarrier();
-
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousPipeline);
-
-    auto dispatchAtrous = [&](VkDescriptorSet set, int stride) {
-        AtrousPushConstants pc{ stride, frameId };
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                m_atrousPipelineLayout, 0, 1, &set, 0, nullptr);
-        vkCmdPushConstants(cmd, m_atrousPipelineLayout,
-                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-        vkCmdDispatch(cmd, gx, gy, 1);
-        computeBarrier();
-    };
-    // Five-pass A-Trous (strides 1/2/4/8/16, ~31-pixel reach). Descriptor
-    // sets cycle PING↔PONG; final result lands in PING after odd-number
-    // passes (5 here), which is what the composite shader binding reads.
-    dispatchAtrous(m_atrousSet_HtoPing,    1);   // history → ping
-    dispatchAtrous(m_atrousSet_PingToPong, 2);   // ping → pong
-    dispatchAtrous(m_atrousSet_PongToPing, 4);   // pong → ping
-    dispatchAtrous(m_atrousSet_PingToPong, 8);   // ping → pong
-    dispatchAtrous(m_atrousSet_PongToPing, 16);  // pong → ping
-
-    // Composite: ping × albedo + Reinhard → outImage
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_compositePipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                            m_compositePipelineLayout, 0, 1, &m_compositeSet, 0, nullptr);
-    vkCmdDispatch(cmd, gx, gy, 1);
-
-    // Compute write → blit read on outImage.
-    VkMemoryBarrier toBlit{};
-    toBlit.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    toBlit.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    toBlit.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(cmd,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         0, 1, &toBlit, 0, nullptr, 0, nullptr);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, m_rtQueries, q + 1);
 }
 
 void VulkanRTPath::BlitToSwapImage(VkCommandBuffer cmd,
@@ -1599,7 +1354,8 @@ void VulkanRTPath::CreateOutputImage(uint32_t width, uint32_t height)
     ic.arrayLayers   = 1;
     ic.samples       = VK_SAMPLE_COUNT_1_BIT;
     ic.tiling        = VK_IMAGE_TILING_OPTIMAL;
-    ic.usage         = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ic.usage         = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+                     | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ic.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
     ic.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(m_device, &ic, nullptr, &m_outputImage) != VK_SUCCESS)
@@ -1637,7 +1393,7 @@ void VulkanRTPath::CreateOutputImage(uint32_t width, uint32_t height)
         ic.arrayLayers   = 1;
         ic.samples       = VK_SAMPLE_COUNT_1_BIT;
         ic.tiling        = VK_IMAGE_TILING_OPTIMAL;
-        ic.usage         = VK_IMAGE_USAGE_STORAGE_BIT;
+        ic.usage         = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         ic.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
         ic.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (vkCreateImage(m_device, &ic, nullptr, &img) != VK_SUCCESS)
@@ -1714,15 +1470,6 @@ void VulkanRTPath::CreateOutputImage(uint32_t width, uint32_t height)
     if (m_albedoImageView)  { vkDestroyImageView(m_device, m_albedoImageView, nullptr);  m_albedoImageView  = VK_NULL_HANDLE; }
     if (m_albedoImage)      { vkDestroyImage(m_device, m_albedoImage, nullptr);          m_albedoImage      = VK_NULL_HANDLE; }
     if (m_albedoImageMem)   { vkFreeMemory(m_device, m_albedoImageMem, nullptr);         m_albedoImageMem   = VK_NULL_HANDLE; }
-    if (m_atrousPingView)   { vkDestroyImageView(m_device, m_atrousPingView, nullptr);   m_atrousPingView   = VK_NULL_HANDLE; }
-    if (m_atrousPing)       { vkDestroyImage(m_device, m_atrousPing, nullptr);           m_atrousPing       = VK_NULL_HANDLE; }
-    if (m_atrousPingMem)    { vkFreeMemory(m_device, m_atrousPingMem, nullptr);          m_atrousPingMem    = VK_NULL_HANDLE; }
-    if (m_atrousPongView)   { vkDestroyImageView(m_device, m_atrousPongView, nullptr);   m_atrousPongView   = VK_NULL_HANDLE; }
-    if (m_atrousPong)       { vkDestroyImage(m_device, m_atrousPong, nullptr);           m_atrousPong       = VK_NULL_HANDLE; }
-    if (m_atrousPongMem)    { vkFreeMemory(m_device, m_atrousPongMem, nullptr);          m_atrousPongMem    = VK_NULL_HANDLE; }
-    if (m_momentsImageView) { vkDestroyImageView(m_device, m_momentsImageView, nullptr); m_momentsImageView = VK_NULL_HANDLE; }
-    if (m_momentsImage)     { vkDestroyImage(m_device, m_momentsImage, nullptr);         m_momentsImage     = VK_NULL_HANDLE; }
-    if (m_momentsImageMem)  { vkFreeMemory(m_device, m_momentsImageMem, nullptr);        m_momentsImageMem  = VK_NULL_HANDLE; }
     if (m_matIdImageView)   { vkDestroyImageView(m_device, m_matIdImageView, nullptr);   m_matIdImageView   = VK_NULL_HANDLE; }
     if (m_matIdImage)       { vkDestroyImage(m_device, m_matIdImage, nullptr);           m_matIdImage       = VK_NULL_HANDLE; }
     if (m_matIdImageMem)    { vkFreeMemory(m_device, m_matIdImageMem, nullptr);          m_matIdImageMem    = VK_NULL_HANDLE; }
@@ -1732,9 +1479,6 @@ void VulkanRTPath::CreateOutputImage(uint32_t width, uint32_t height)
 
     allocStorageImage(VK_FORMAT_R16G16B16A16_SFLOAT, m_historyImage, m_historyImageMem, m_historyImageView, "history");
     allocStorageImage(VK_FORMAT_R8G8B8A8_UNORM,      m_albedoImage,  m_albedoImageMem,  m_albedoImageView,  "albedo");
-    allocStorageImage(VK_FORMAT_R16G16B16A16_SFLOAT, m_atrousPing,   m_atrousPingMem,   m_atrousPingView,   "atrous ping");
-    allocStorageImage(VK_FORMAT_R16G16B16A16_SFLOAT, m_atrousPong,   m_atrousPongMem,   m_atrousPongView,   "atrous pong");
-    allocStorageImage(VK_FORMAT_R16G16B16A16_SFLOAT, m_momentsImage, m_momentsImageMem, m_momentsImageView, "moments");
     allocStorageImage(VK_FORMAT_R32_UINT,            m_matIdImage,   m_matIdImageMem,   m_matIdImageView,   "matId");
     allocDepthImage();
 
@@ -1742,8 +1486,8 @@ void VulkanRTPath::CreateOutputImage(uint32_t width, uint32_t height)
     // uses DEPTH aspect; the rest are COLOR.
     {
         VkCommandBuffer initCmd = BeginOneShotCmd();
-        VkImageMemoryBarrier bs[8]{};
-        for (int i = 0; i < 8; ++i) {
+        VkImageMemoryBarrier bs[5]{};
+        for (int i = 0; i < 5; ++i) {
             bs[i].sType            = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             bs[i].oldLayout        = VK_IMAGE_LAYOUT_UNDEFINED;
             bs[i].newLayout        = VK_IMAGE_LAYOUT_GENERAL;
@@ -1756,16 +1500,13 @@ void VulkanRTPath::CreateOutputImage(uint32_t width, uint32_t height)
         bs[0].image = m_outputImage;
         bs[1].image = m_historyImage;
         bs[2].image = m_albedoImage;
-        bs[3].image = m_atrousPing;
-        bs[4].image = m_atrousPong;
-        bs[5].image = m_momentsImage;
-        bs[6].image = m_matIdImage;
-        bs[7].image = m_depthImage;
-        bs[7].subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        bs[3].image = m_matIdImage;
+        bs[4].image = m_depthImage;
+        bs[4].subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
         vkCmdPipelineBarrier(initCmd,
                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                             VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0, 0, nullptr, 0, nullptr, 8, bs);
+                             VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                             0, 0, nullptr, 0, nullptr, 5, bs);
         EndAndSubmitOneShotCmd(initCmd);
     }
 
@@ -1792,6 +1533,450 @@ void VulkanRTPath::CreateOutputImage(uint32_t width, uint32_t height)
         vkCmdFillBuffer(initCmd, m_reservoirBuf2, 0, reservoirSize, 0u);
         EndAndSubmitOneShotCmd(initCmd);
     }
+
+    CreateDenoiseBuffers();
+    if (m_nnApply) CreateNeuralDenoiseBuffers();  // new size, new image views
+}
+
+void VulkanRTPath::CreateDenoiseBuffers()
+{
+    DestroyDenoiseBuffers();
+
+    const VkDeviceSize pixels   = (VkDeviceSize)m_outputWidth * m_outputHeight;
+    const VkDeviceSize readback = pixels * 8 + pixels * 4;  // RGBA16F light, then RGBA8 albedo
+    const VkDeviceSize upload   = pixels * 4;
+
+    auto makeBuffer = [&](VkDeviceSize size, VkBufferUsageFlags usage, VulkanMemoryUsage memUsage,
+                          VkBuffer& buf, VulkanAllocation& alloc)
+    {
+        VkBufferCreateInfo ci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        ci.size        = size;
+        ci.usage       = usage;
+        ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(m_device, &ci, nullptr, &buf) != VK_SUCCESS)
+            ERROR_AND_DIE("VulkanRTPath::CreateDenoiseBuffers: vkCreateBuffer failed");
+        alloc = g_vulkanMemoryPool->AllocateBufferMemory(buf, memUsage);
+        vkBindBufferMemory(m_device, buf, alloc.memory, alloc.offset);
+    };
+
+    for (DenoiseSlot& s : m_denoise)
+    {
+        makeBuffer(readback, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VulkanMemoryUsage::GPU_TO_CPU, s.readback, s.readbackAlloc);
+        makeBuffer(upload,   VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VulkanMemoryUsage::CPU_TO_GPU, s.upload,   s.uploadAlloc);
+        s.hasData = false;
+    }
+
+    // GPU_TO_CPU only asks for HOST_CACHED; on a non-coherent type the CPU
+    // has to invalidate before reading (NVIDIA's cached type is coherent).
+    VkPhysicalDeviceMemoryProperties memProps;
+    vkGetPhysicalDeviceMemoryProperties(m_renderer->m_physicalDevice, &memProps);
+    m_denoiseReadbackCoherent = (memProps.memoryTypes[m_denoise[0].readbackAlloc.poolIndex].propertyFlags
+                                 & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    VkPhysicalDeviceProperties devProps;
+    vkGetPhysicalDeviceProperties(m_renderer->m_physicalDevice, &devProps);
+    m_nonCoherentAtom = devProps.limits.nonCoherentAtomSize;
+}
+
+void VulkanRTPath::DestroyDenoiseBuffers()
+{
+    for (DenoiseSlot& s : m_denoise)
+    {
+        if (s.readback) vkDestroyBuffer(m_device, s.readback, nullptr);
+        if (s.upload)   vkDestroyBuffer(m_device, s.upload, nullptr);
+        g_vulkanMemoryPool->Free(s.readbackAlloc);
+        g_vulkanMemoryPool->Free(s.uploadAlloc);
+        s = DenoiseSlot{};
+    }
+}
+
+VulkanRTPath::DenoiseFrame VulkanRTPath::BeginDenoiseFrame()
+{
+    DenoiseSlot& s = m_denoise[m_denoiseFrame % kDenoiseSlots];
+    const size_t pixels = (size_t)m_outputWidth * m_outputHeight;
+
+    DenoiseFrame f;
+    f.width  = m_outputWidth;
+    f.height = m_outputHeight;
+    f.upload = (uint8_t*)s.uploadAlloc.mappedPtr;
+    if (s.hasData)
+    {
+        if (!m_denoiseReadbackCoherent)
+        {
+            // Invalidate from the atom-aligned start to the end of the block.
+            VkMappedMemoryRange range{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+            range.memory = s.readbackAlloc.memory;
+            range.offset = s.readbackAlloc.offset / m_nonCoherentAtom * m_nonCoherentAtom;
+            range.size   = VK_WHOLE_SIZE;
+            vkInvalidateMappedMemoryRanges(m_device, 1, &range);
+        }
+        const uint8_t* base = (const uint8_t*)s.readbackAlloc.mappedPtr;
+        f.light  = (const uint16_t*)base;
+        f.albedo = base + pixels * 8;
+    }
+    return f;
+}
+
+void VulkanRTPath::EndDenoiseFrame(VkCommandBuffer cmd, bool uploadWritten)
+{
+    DenoiseSlot& s = m_denoise[m_denoiseFrame % kDenoiseSlots];
+    const VkDeviceSize pixels = (VkDeviceSize)m_outputWidth * m_outputHeight;
+
+    VkMemoryBarrier toTransfer{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    toTransfer.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &toTransfer, 0, nullptr, 0, nullptr);
+
+    VkBufferImageCopy region{};
+    region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    region.imageExtent      = { m_outputWidth, m_outputHeight, 1 };
+    vkCmdCopyImageToBuffer(cmd, m_historyImage, VK_IMAGE_LAYOUT_GENERAL, s.readback, 1, &region);
+    region.bufferOffset = pixels * 8;
+    vkCmdCopyImageToBuffer(cmd, m_albedoImage, VK_IMAGE_LAYOUT_GENERAL, s.readback, 1, &region);
+
+    if (uploadWritten)
+    {
+        region.bufferOffset = 0;
+        vkCmdCopyBufferToImage(cmd, s.upload, m_outputImage, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    }
+
+    // Host sees the readback after the fence; BlitToSwapImage's barrier only
+    // covers shader writes, so the upload copy needs its own; next frame's
+    // raygen must not overwrite history/albedo while they are being copied.
+    VkMemoryBarrier after{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    after.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    after.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT
+                        | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT
+                         | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+                         0, 1, &after, 0, nullptr, 0, nullptr);
+
+    s.hasData = true;
+    ++m_denoiseFrame;
+}
+
+// Weight offsets in vec4s, matching export_kpcn.py's gpu_weights().
+static constexpr int kNNInW   = 0;                    // [9][6][32]
+static constexpr int kNNInB   = kNNInW + 9 * 6 * 8;   // 32
+static constexpr int kNNMidW0 = kNNInB + 8;           // [9][32][32] + 32 bias, x3
+static constexpr int kNNMidStride = 9 * 32 * 8 + 8;
+static constexpr int kNNOutW  = kNNMidW0 + 3 * kNNMidStride;  // [32][28]
+static constexpr int kNNOutB  = kNNOutW + 32 * 7;             // 28
+static constexpr int kNNTotal = kNNOutB + 7;
+
+struct NNPush { int32_t width, height, wOff, bOff; };
+
+static uint16_t FloatToHalf(float f)
+{
+    uint32_t x; memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t  e    = (int32_t)((x >> 23) & 0xFF) - 127 + 15;
+    uint32_t m    = x & 0x7FFFFFu;
+    if (e >= 31) return (uint16_t)(sign | 0x7C00u);
+    if (e <= 0)
+    {
+        if (e < -10) return (uint16_t)sign;
+        m |= 0x800000u;
+        uint32_t shift = (uint32_t)(14 - e);
+        uint32_t h = m >> shift, rem = m & ((1u << shift) - 1), halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (h & 1))) ++h;
+        return (uint16_t)(sign | h);
+    }
+    uint32_t h = ((uint32_t)e << 10) | (m >> 13), rem = m & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1))) ++h;  // carry into the exponent is fine
+    return (uint16_t)(sign | h);
+}
+
+// Bindings shared by all KPCN passes: 0-2 light/albedo/out images, 3-5 act in/out
+// and weights, 6 camera UBO, 7-8 ReSTIR reservoirs (hitWorld), 9 temporal history.
+static constexpr uint32_t kNNBindings = 10;
+static VkDescriptorType NNBindingType(uint32_t b)
+{
+    if (b < 3)  return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    if (b == 6) return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+}
+
+void VulkanRTPath::CreateNeuralDenoiser(const char* weightsPath, const char* convInSpv, const char* convMidSpv,
+                                        const char* convMidCMSpv, const char* applySpv, const char* temporalSpv)
+{
+    std::vector<char> weights = LoadFile(weightsPath);
+    GUARANTEE_OR_DIE(weights.size() == (size_t)kNNTotal * 16,
+                     Stringf("VulkanRTPath: %s has %zu bytes, expected %d", weightsPath, weights.size(), kNNTotal * 16));
+
+    // fp16 copy of the three mid layers' [9][32][32] weights, appended to the same
+    // buffer for the cooperative-matrix conv (B operands must be fp16).
+    m_nnMid16Off = (int)(weights.size() / 2);
+    {
+        const float* src = reinterpret_cast<const float*>(weights.data());
+        std::vector<uint16_t> mid16(3 * 9 * 32 * 32);
+        for (int l = 0; l < 3; ++l)
+            for (int i = 0; i < 9 * 32 * 32; ++i)
+                mid16[l * 9 * 32 * 32 + i] = FloatToHalf(src[(kNNMidW0 + l * kNNMidStride) * 4 + i]);
+        const char* bytes = reinterpret_cast<const char*>(mid16.data());
+        weights.insert(weights.end(), bytes, bytes + mid16.size() * sizeof(uint16_t));
+    }
+
+    VkDescriptorSetLayoutBinding b[kNNBindings]{};
+    for (uint32_t i = 0; i < kNNBindings; ++i)
+    {
+        b[i].binding         = i;
+        b[i].descriptorType  = NNBindingType(i);
+        b[i].descriptorCount = 1;
+        b[i].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo slci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    slci.bindingCount = kNNBindings;
+    slci.pBindings    = b;
+    vkCreateDescriptorSetLayout(m_device, &slci, nullptr, &m_nnSetLayout);
+
+    VkPushConstantRange pcr{ VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(NNPush) };
+    VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    plci.setLayoutCount         = 1;
+    plci.pSetLayouts            = &m_nnSetLayout;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges    = &pcr;
+    vkCreatePipelineLayout(m_device, &plci, nullptr, &m_nnPipelineLayout);
+
+    auto makePipeline = [&](const char* spvPath) {
+        VkShaderModule mod = CreateShaderModuleFromSPV(m_device, LoadFile(spvPath));
+        VkComputePipelineCreateInfo ci{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+        ci.stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = mod;
+        ci.stage.pName  = "main";
+        ci.layout       = m_nnPipelineLayout;
+        VkPipeline p = VK_NULL_HANDLE;
+        if (vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &ci, nullptr, &p) != VK_SUCCESS)
+            ERROR_AND_DIE(Stringf("VulkanRTPath: compute pipeline for %s failed", spvPath));
+        vkDestroyShaderModule(m_device, mod, nullptr);
+        return p;
+    };
+    m_nnConvIn  = makePipeline(convInSpv);
+    m_nnConvMid = makePipeline(convMidSpv);
+    m_nnConvMidCM = makePipeline(convMidCMSpv);
+    m_nnApply    = makePipeline(applySpv);
+    m_nnTemporal = makePipeline(temporalSpv);
+
+    VkDescriptorPoolSize sizes[3] = { { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  2 * 3 },
+                                      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * 6 },
+                                      { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * 1 } };
+    VkDescriptorPoolCreateInfo dpci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpci.maxSets       = 2;
+    dpci.poolSizeCount = 3;
+    dpci.pPoolSizes    = sizes;
+    vkCreateDescriptorPool(m_device, &dpci, nullptr, &m_nnDescPool);
+    VkDescriptorSetLayout layouts[2] = { m_nnSetLayout, m_nnSetLayout };
+    VkDescriptorSetAllocateInfo dsai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dsai.descriptorPool     = m_nnDescPool;
+    dsai.descriptorSetCount = 2;
+    dsai.pSetLayouts        = layouts;
+    vkAllocateDescriptorSets(m_device, &dsai, m_nnSet);
+
+    // Weights: staged through a CPU_TO_GPU pool buffer into GPU_ONLY.
+    auto makeBuffer = [&](VkDeviceSize size, VkBufferUsageFlags usage, VulkanMemoryUsage memUsage,
+                          VkBuffer& buf, VulkanAllocation& alloc) {
+        VkBufferCreateInfo ci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        ci.size        = size;
+        ci.usage       = usage;
+        ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        vkCreateBuffer(m_device, &ci, nullptr, &buf);
+        alloc = g_vulkanMemoryPool->AllocateBufferMemory(buf, memUsage);
+        vkBindBufferMemory(m_device, buf, alloc.memory, alloc.offset);
+    };
+    VkBuffer staging; VulkanAllocation stagingAlloc;
+    makeBuffer(weights.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VulkanMemoryUsage::CPU_TO_GPU, staging, stagingAlloc);
+    memcpy(stagingAlloc.mappedPtr, weights.data(), weights.size());
+    makeBuffer(weights.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+               VulkanMemoryUsage::GPU_ONLY, m_nnWeights, m_nnWeightsAlloc);
+    VkCommandBuffer cmd = BeginOneShotCmd();
+    VkBufferCopy region{ 0, 0, weights.size() };
+    vkCmdCopyBuffer(cmd, staging, m_nnWeights, 1, &region);
+    EndAndSubmitOneShotCmd(cmd);
+    vkDestroyBuffer(m_device, staging, nullptr);
+    g_vulkanMemoryPool->Free(stagingAlloc);
+
+    VkQueryPoolCreateInfo qpci{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+    qpci.queryType  = VK_QUERY_TYPE_TIMESTAMP;
+    qpci.queryCount = 2 * kNNTimestamps;
+    vkCreateQueryPool(m_device, &qpci, nullptr, &m_nnQueries);
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(m_renderer->m_physicalDevice, &props);
+    m_timestampPeriodNs = props.limits.timestampPeriod;
+
+    CreateNeuralDenoiseBuffers();
+}
+
+void VulkanRTPath::CreateNeuralDenoiseBuffers()
+{
+    DestroyNeuralDenoiseBuffers();
+
+    const VkDeviceSize bytes = (VkDeviceSize)m_outputWidth * m_outputHeight * 64;  // 32 halves
+    for (int i = 0; i < 2; ++i)
+    {
+        VkBufferCreateInfo ci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        ci.size        = bytes;
+        ci.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        vkCreateBuffer(m_device, &ci, nullptr, &m_nnAct[i]);
+        m_nnActAlloc[i] = g_vulkanMemoryPool->AllocateBufferMemory(m_nnAct[i], VulkanMemoryUsage::GPU_ONLY);
+        vkBindBufferMemory(m_device, m_nnAct[i], m_nnActAlloc[i].memory, m_nnActAlloc[i].offset);
+    }
+
+    VkBufferCreateInfo hci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    hci.size        = (VkDeviceSize)m_outputWidth * m_outputHeight * 16 * 2;  // rgb, eye distance, history length (halves)
+    hci.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    hci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    vkCreateBuffer(m_device, &hci, nullptr, &m_nnHistory);
+    m_nnHistoryAlloc = g_vulkanMemoryPool->AllocateBufferMemory(m_nnHistory, VulkanMemoryUsage::GPU_ONLY);
+    vkBindBufferMemory(m_device, m_nnHistory, m_nnHistoryAlloc.memory, m_nnHistoryAlloc.offset);
+    m_nnHistValid = false;
+
+    for (int i = 0; i < 2; ++i)
+    {
+        VkDescriptorImageInfo img[3] = {
+            { VK_NULL_HANDLE, m_historyImageView, VK_IMAGE_LAYOUT_GENERAL },
+            { VK_NULL_HANDLE, m_albedoImageView,  VK_IMAGE_LAYOUT_GENERAL },
+            { VK_NULL_HANDLE, m_outputImageView,  VK_IMAGE_LAYOUT_GENERAL },
+        };
+        VkDescriptorBufferInfo buf[7] = {
+            { m_nnAct[i],       0, VK_WHOLE_SIZE },
+            { m_nnAct[1 - i],   0, VK_WHOLE_SIZE },
+            { m_nnWeights,      0, VK_WHOLE_SIZE },
+            { m_cameraUBO,      0, VK_WHOLE_SIZE },
+            { m_reservoirBuf,   0, VK_WHOLE_SIZE },
+            { m_reservoirBuf2,  0, VK_WHOLE_SIZE },
+            { m_nnHistory,      0, VK_WHOLE_SIZE },
+        };
+        VkWriteDescriptorSet w[kNNBindings]{};
+        for (uint32_t b = 0; b < kNNBindings; ++b)
+        {
+            w[b].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[b].dstSet          = m_nnSet[i];
+            w[b].dstBinding      = b;
+            w[b].descriptorCount = 1;
+            w[b].descriptorType  = NNBindingType(b);
+            if (b < 3) w[b].pImageInfo  = &img[b];
+            else       w[b].pBufferInfo = &buf[b - 3];
+        }
+        vkUpdateDescriptorSets(m_device, kNNBindings, w, 0, nullptr);
+    }
+}
+
+void VulkanRTPath::DestroyNeuralDenoiseBuffers()
+{
+    for (int i = 0; i < 2; ++i)
+    {
+        if (m_nnAct[i]) vkDestroyBuffer(m_device, m_nnAct[i], nullptr);
+        m_nnAct[i] = VK_NULL_HANDLE;
+        g_vulkanMemoryPool->Free(m_nnActAlloc[i]);
+    }
+    if (m_nnHistory) vkDestroyBuffer(m_device, m_nnHistory, nullptr);
+    m_nnHistory = VK_NULL_HANDLE;
+    g_vulkanMemoryPool->Free(m_nnHistoryAlloc);
+}
+
+void VulkanRTPath::DestroyNeuralDenoiser()
+{
+    DestroyNeuralDenoiseBuffers();
+    if (m_nnWeights)        vkDestroyBuffer(m_device, m_nnWeights, nullptr);
+    g_vulkanMemoryPool->Free(m_nnWeightsAlloc);
+    if (m_nnQueries)        vkDestroyQueryPool(m_device, m_nnQueries, nullptr);
+    if (m_nnDescPool)       vkDestroyDescriptorPool(m_device, m_nnDescPool, nullptr);
+    if (m_nnConvIn)         vkDestroyPipeline(m_device, m_nnConvIn, nullptr);
+    if (m_nnConvMid)        vkDestroyPipeline(m_device, m_nnConvMid, nullptr);
+    if (m_nnConvMidCM)      vkDestroyPipeline(m_device, m_nnConvMidCM, nullptr);
+    m_nnConvMidCM = VK_NULL_HANDLE;
+    if (m_nnApply)          vkDestroyPipeline(m_device, m_nnApply, nullptr);
+    if (m_nnTemporal)       vkDestroyPipeline(m_device, m_nnTemporal, nullptr);
+    m_nnTemporal = VK_NULL_HANDLE;
+    if (m_nnPipelineLayout) vkDestroyPipelineLayout(m_device, m_nnPipelineLayout, nullptr);
+    if (m_nnSetLayout)      vkDestroyDescriptorSetLayout(m_device, m_nnSetLayout, nullptr);
+    m_nnWeights = VK_NULL_HANDLE;  m_nnQueries = VK_NULL_HANDLE;  m_nnDescPool = VK_NULL_HANDLE;
+    m_nnConvIn  = VK_NULL_HANDLE;  m_nnConvMid = VK_NULL_HANDLE;  m_nnApply    = VK_NULL_HANDLE;
+    m_nnPipelineLayout = VK_NULL_HANDLE;
+    m_nnSetLayout      = VK_NULL_HANDLE;
+}
+
+void VulkanRTPath::RunNeuralDenoise(VkCommandBuffer cmd)
+{
+    // This slot's timestamps are from two frames ago; its fence has been waited on.
+    const uint32_t q = (m_nnFrame % 2) * kNNTimestamps;
+    if (m_nnFrame >= 2)
+    {
+        uint64_t r[kNNTimestamps * 2];  // value, availability per query
+        VkResult res = vkGetQueryPoolResults(m_device, m_nnQueries, q, kNNTimestamps, sizeof(r), r, 2 * sizeof(uint64_t),
+                                             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        bool ready = res == VK_SUCCESS;
+        for (uint32_t i = 0; i < kNNTimestamps; ++i) ready = ready && r[i * 2 + 1];
+        auto smooth = [](float& acc, float ms) { acc = acc == 0.f ? ms : 0.95f * acc + 0.05f * ms; };
+        if (ready)
+        {
+            auto ms = [&](uint32_t a, uint32_t b) {
+                return (float)((double)(r[b * 2] - r[a * 2]) * m_timestampPeriodNs * 1e-6);
+            };
+            smooth(m_nnGpuMs, ms(0, kNNTimestamps - 1));
+            for (uint32_t i = 0; i < kNNPasses; ++i) smooth(m_nnPassMs[i], ms(i, i + 1));
+        }
+    }
+    ++m_nnFrame;
+    vkCmdResetQueryPool(cmd, m_nnQueries, q, kNNTimestamps);
+
+    VkMemoryBarrier fromRT{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    fromRT.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    fromRT.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &fromRT, 0, nullptr, 0, nullptr);
+    vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, m_nnQueries, q);
+
+    VkMemoryBarrier between{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    between.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    between.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+
+    // conv_in writes act[0]; mids go 0->1, 1->0, 0->1; apply reads act[1] and
+    // writes the denoised light into act[0], which temporal reads.
+    uint32_t stamp = q + 1;
+    auto pass = [&](VkPipeline pipe, int set, int wOff, int bOff, bool barrierAfter, uint32_t tileW = 16, uint32_t tileH = 8) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_nnPipelineLayout, 0, 1, &m_nnSet[set], 0, nullptr);
+        NNPush pc{ (int32_t)m_outputWidth, (int32_t)m_outputHeight, wOff, bOff };
+        vkCmdPushConstants(cmd, m_nnPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd, (m_outputWidth + tileW - 1) / tileW, (m_outputHeight + tileH - 1) / tileH, 1);
+        if (barrierAfter)
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 1, &between, 0, nullptr, 0, nullptr);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, m_nnQueries, stamp++);
+    };
+    pass(m_nnConvIn, 1, kNNInW, kNNInB, true, 32, 16);  // 2x2 px per invocation
+    for (int l = 0; l < 3; ++l)
+    {
+        int w = kNNMidW0 + l * kNNMidStride;
+        int set = l % 2 == 0 ? 0 : 1;
+        if (m_nnUseCoopMat && m_outputWidth % 16 == 0)  // the CM shader stores whole 16-px strips
+            pass(m_nnConvMidCM, set, m_nnMid16Off + l * 9 * 32 * 32, w + 9 * 32 * 8, true, 32, 16);
+        else
+            pass(m_nnConvMid, set, w, w + 9 * 32 * 8, true, 32, 16);  // 2x2 px per invocation
+    }
+    pass(m_nnApply, 1, kNNOutW, kNNOutB, true);
+
+    // A skipped frame (denoiser off, other render path) leaves stale history.
+    const bool reset = !m_nnHistValid || m_frameId != m_nnLastFrameId + 1;
+    pass(m_nnTemporal, 0, (int)m_nnHistRead, reset ? 1 : 0, false);
+    m_nnHistRead    = 1 - m_nnHistRead;
+    m_nnHistValid   = true;
+    m_nnLastFrameId = m_frameId;
+
+    // outImage goes to BlitToSwapImage next; next frame's raygen rewrites
+    // history/outImage, which this frame's passes read; next frame's temporal
+    // pass reads the history half written here.
+    VkMemoryBarrier toBlit{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    toBlit.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    toBlit.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR
+                         | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &toBlit, 0, nullptr, 0, nullptr);
 }
 
 void VulkanRTPath::DestroyOutputImage()
@@ -1805,24 +1990,12 @@ void VulkanRTPath::DestroyOutputImage()
     if (m_albedoImageView)  vkDestroyImageView(m_device, m_albedoImageView, nullptr);
     if (m_albedoImage)      vkDestroyImage(m_device, m_albedoImage, nullptr);
     if (m_albedoImageMem)   vkFreeMemory(m_device, m_albedoImageMem, nullptr);
-    if (m_atrousPingView)   vkDestroyImageView(m_device, m_atrousPingView, nullptr);
-    if (m_atrousPing)       vkDestroyImage(m_device, m_atrousPing, nullptr);
-    if (m_atrousPingMem)    vkFreeMemory(m_device, m_atrousPingMem, nullptr);
-    if (m_atrousPongView)   vkDestroyImageView(m_device, m_atrousPongView, nullptr);
-    if (m_atrousPong)       vkDestroyImage(m_device, m_atrousPong, nullptr);
-    if (m_atrousPongMem)    vkFreeMemory(m_device, m_atrousPongMem, nullptr);
-    if (m_momentsImageView) vkDestroyImageView(m_device, m_momentsImageView, nullptr);
-    if (m_momentsImage)     vkDestroyImage(m_device, m_momentsImage, nullptr);
-    if (m_momentsImageMem)  vkFreeMemory(m_device, m_momentsImageMem, nullptr);
     if (m_matIdImageView)   vkDestroyImageView(m_device, m_matIdImageView, nullptr);
     if (m_matIdImage)       vkDestroyImage(m_device, m_matIdImage, nullptr);
     if (m_matIdImageMem)    vkFreeMemory(m_device, m_matIdImageMem, nullptr);
     if (m_depthImageView)   vkDestroyImageView(m_device, m_depthImageView, nullptr);
     if (m_depthImage)       vkDestroyImage(m_device, m_depthImage, nullptr);
     if (m_depthImageMem)    vkFreeMemory(m_device, m_depthImageMem, nullptr);
-    m_momentsImageView = VK_NULL_HANDLE;
-    m_momentsImage     = VK_NULL_HANDLE;
-    m_momentsImageMem  = VK_NULL_HANDLE;
     m_matIdImageView   = VK_NULL_HANDLE;
     m_matIdImage       = VK_NULL_HANDLE;
     m_matIdImageMem    = VK_NULL_HANDLE;
@@ -1838,12 +2011,8 @@ void VulkanRTPath::DestroyOutputImage()
     m_albedoImageView  = VK_NULL_HANDLE;
     m_albedoImage      = VK_NULL_HANDLE;
     m_albedoImageMem   = VK_NULL_HANDLE;
-    m_atrousPingView   = VK_NULL_HANDLE;
-    m_atrousPing       = VK_NULL_HANDLE;
-    m_atrousPingMem    = VK_NULL_HANDLE;
-    m_atrousPongView   = VK_NULL_HANDLE;
-    m_atrousPong       = VK_NULL_HANDLE;
-    m_atrousPongMem    = VK_NULL_HANDLE;
+
+    DestroyDenoiseBuffers();
 }
 
 uint32_t VulkanRTPath::FindMemoryType(uint32_t typeBits, VkMemoryPropertyFlags props)
