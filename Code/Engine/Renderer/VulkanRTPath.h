@@ -133,6 +133,8 @@ public:
     void  RunNeuralDenoise(VkCommandBuffer cmd);   // after TraceRays, before BlitToSwapImage
     float GetNeuralDenoiseMs() const { return m_nnGpuMs; }
     float GetTraceMs() const { return m_traceMs; }
+    float GetTraceMsLast() const { return m_traceMsLast; }
+    float GetNeuralDenoiseMsLast() const { return m_nnGpuMsLast; }
     // conv_in, mid1, mid2, mid3, apply, temporal; smoothed like the total.
     const float* GetNeuralDenoisePassMs() const { return m_nnPassMs; }
 
@@ -297,6 +299,8 @@ private:
     VkQueryPool           m_rtQueries        = VK_NULL_HANDLE;  // start/end of TraceRays per frame slot
     uint32_t              m_rtFrame          = 0;
     float                 m_traceMs          = 0.f;
+    float                 m_traceMsLast      = 0.f;  // unsmoothed, for benchmarking
+    float                 m_nnGpuMsLast      = 0.f;
 
     void           CreateNeuralDenoiseBuffers();
     void           DestroyNeuralDenoiseBuffers();
@@ -308,6 +312,8 @@ private:
                                            VkMemoryPropertyFlags memProps,
                                            VkBuffer& outBuffer, VkDeviceMemory& outMemory);
     VkDeviceAddress GetASDeviceAddress(VkAccelerationStructureKHR as);
+    void           CreateDeviceLocalBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* data,
+                                           VkBuffer& outBuffer, VkDeviceMemory& outMemory);
 
     VkCommandBuffer BeginOneShotCmd();
     void            EndAndSubmitOneShotCmd(VkCommandBuffer cmd);

@@ -133,30 +133,12 @@ VulkanBLAS VulkanRTPath::BuildBLAS(const float*    vertexPositions,
         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
         VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    const VkMemoryPropertyFlags hostCoherent =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
-    CreateAndAllocateBuffer(vertexBufSize,
-                            asInputUsage | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                            hostCoherent,
+    CreateDeviceLocalBuffer(vertexBufSize, asInputUsage | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vertexPositions,
                             blas.vertexBuf, blas.vertexMem);
-    {
-        void* mapped = nullptr;
-        vkMapMemory(m_device, blas.vertexMem, 0, vertexBufSize, 0, &mapped);
-        memcpy(mapped, vertexPositions, (size_t)vertexBufSize);
-        vkUnmapMemory(m_device, blas.vertexMem);
-    }
 
-    CreateAndAllocateBuffer(indexBufSize,
-                            asInputUsage | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                            hostCoherent,
+    CreateDeviceLocalBuffer(indexBufSize, asInputUsage | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indices,
                             blas.indexBuf, blas.indexMem);
-    {
-        void* mapped = nullptr;
-        vkMapMemory(m_device, blas.indexMem, 0, indexBufSize, 0, &mapped);
-        memcpy(mapped, indices, (size_t)indexBufSize);
-        vkUnmapMemory(m_device, blas.indexMem);
-    }
 
     const VkDeviceAddress vbAddr = GetBufferDeviceAddress(blas.vertexBuf);
     const VkDeviceAddress ibAddr = GetBufferDeviceAddress(blas.indexBuf);
@@ -652,34 +634,13 @@ void VulkanRTPath::SetMaterialBuffers(const float*    matColorsRGB, uint32_t num
     if (m_triMatIdsBuf) { vkDestroyBuffer(m_device, m_triMatIdsBuf, nullptr); m_triMatIdsBuf = VK_NULL_HANDLE; }
     if (m_triMatIdsMem) { vkFreeMemory(m_device, m_triMatIdsMem, nullptr);    m_triMatIdsMem = VK_NULL_HANDLE; }
 
-    const VkMemoryPropertyFlags hostCoherent =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-
     const VkDeviceSize matSize = numMaterials * sizeof(float) * 3;
-    CreateAndAllocateBuffer(matSize,
-                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                            hostCoherent,
+    CreateDeviceLocalBuffer(matSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, matColorsRGB,
                             m_matColorsBuf, m_matColorsMem);
-    {
-        void* mapped = nullptr;
-        vkMapMemory(m_device, m_matColorsMem, 0, matSize, 0, &mapped);
-        memcpy(mapped, matColorsRGB, (size_t)matSize);
-        vkUnmapMemory(m_device, m_matColorsMem);
-    }
 
     const VkDeviceSize idSize = numTriangles * sizeof(uint32_t);
-    CreateAndAllocateBuffer(idSize,
-                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                            hostCoherent,
+    CreateDeviceLocalBuffer(idSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, triMatIds,
                             m_triMatIdsBuf, m_triMatIdsMem);
-    {
-        void* mapped = nullptr;
-        vkMapMemory(m_device, m_triMatIdsMem, 0, idSize, 0, &mapped);
-        memcpy(mapped, triMatIds, (size_t)idSize);
-        vkUnmapMemory(m_device, m_triMatIdsMem);
-    }
 }
 
 void VulkanRTPath::SetUVs(const float* uvCoords, uint32_t numUVs,
@@ -690,32 +651,13 @@ void VulkanRTPath::SetUVs(const float* uvCoords, uint32_t numUVs,
     if (m_uvIdxBuf)    { vkDestroyBuffer(m_device, m_uvIdxBuf,    nullptr); m_uvIdxBuf    = VK_NULL_HANDLE; }
     if (m_uvIdxMem)    { vkFreeMemory(m_device, m_uvIdxMem,    nullptr);    m_uvIdxMem    = VK_NULL_HANDLE; }
 
-    const VkMemoryPropertyFlags hostCoherent =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-
     const VkDeviceSize uvSize = numUVs * sizeof(float) * 2;
-    CreateAndAllocateBuffer(uvSize,
-                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                            hostCoherent,
+    CreateDeviceLocalBuffer(uvSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, uvCoords,
                             m_uvCoordsBuf, m_uvCoordsMem);
-    {
-        void* mapped = nullptr;
-        vkMapMemory(m_device, m_uvCoordsMem, 0, uvSize, 0, &mapped);
-        memcpy(mapped, uvCoords, (size_t)uvSize);
-        vkUnmapMemory(m_device, m_uvCoordsMem);
-    }
 
     const VkDeviceSize idxSize = numTriangles * 3 * sizeof(uint32_t);
-    CreateAndAllocateBuffer(idxSize,
-                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                            hostCoherent,
+    CreateDeviceLocalBuffer(idxSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, uvIndices,
                             m_uvIdxBuf, m_uvIdxMem);
-    {
-        void* mapped = nullptr;
-        vkMapMemory(m_device, m_uvIdxMem, 0, idxSize, 0, &mapped);
-        memcpy(mapped, uvIndices, (size_t)idxSize);
-        vkUnmapMemory(m_device, m_uvIdxMem);
-    }
 }
 
 void VulkanRTPath::SetTextures(const std::vector<std::string>& texturePaths,
@@ -924,27 +866,11 @@ void VulkanRTPath::SetTextures(const std::vector<std::string>& texturePaths,
     }
 
     const VkDeviceSize matSize = numMaterials * sizeof(int32_t);
-    CreateAndAllocateBuffer(matSize,
-                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    CreateDeviceLocalBuffer(matSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, matDiffuseSlot,
                             m_matTexSlotBuf, m_matTexSlotMem);
-    {
-        void* mapped = nullptr;
-        vkMapMemory(m_device, m_matTexSlotMem, 0, matSize, 0, &mapped);
-        memcpy(mapped, matDiffuseSlot, (size_t)matSize);
-        vkUnmapMemory(m_device, m_matTexSlotMem);
-    }
 
-    CreateAndAllocateBuffer(matSize,
-                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    CreateDeviceLocalBuffer(matSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, matNormalSlot,
                             m_matNormalSlotBuf, m_matNormalSlotMem);
-    {
-        void* mapped = nullptr;
-        vkMapMemory(m_device, m_matNormalSlotMem, 0, matSize, 0, &mapped);
-        memcpy(mapped, matNormalSlot, (size_t)matSize);
-        vkUnmapMemory(m_device, m_matNormalSlotMem);
-    }
 }
 
 void VulkanRTPath::SetLights(const float* lightData, uint32_t numLights)
@@ -953,14 +879,7 @@ void VulkanRTPath::SetLights(const float* lightData, uint32_t numLights)
     if (m_lightsMem) { vkFreeMemory(m_device, m_lightsMem, nullptr);    m_lightsMem = VK_NULL_HANDLE; }
 
     const VkDeviceSize size = (VkDeviceSize)numLights * sizeof(float) * 8;   // 2 vec4 per light
-    CreateAndAllocateBuffer(size,
-                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                            m_lightsBuf, m_lightsMem);
-    void* mapped = nullptr;
-    vkMapMemory(m_device, m_lightsMem, 0, size, 0, &mapped);
-    memcpy(mapped, lightData, (size_t)size);
-    vkUnmapMemory(m_device, m_lightsMem);
+    CreateDeviceLocalBuffer(size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, lightData, m_lightsBuf, m_lightsMem);
 }
 
 void VulkanRTPath::UpdateDescriptors(const VulkanTLAS& tlas, const VulkanBLAS& geomBLAS)
@@ -1281,6 +1200,7 @@ void VulkanRTPath::TraceRays(VkCommandBuffer cmd, uint32_t width, uint32_t heigh
             && r[1] && r[3])
         {
             float ms = (float)((double)(r[2] - r[0]) * m_timestampPeriodNs * 1e-6);
+            m_traceMsLast = ms;
             m_traceMs = m_traceMs == 0.f ? ms : 0.95f * m_traceMs + 0.05f * ms;
         }
     }
@@ -1963,6 +1883,7 @@ void VulkanRTPath::RunNeuralDenoise(VkCommandBuffer cmd)
             auto ms = [&](uint32_t a, uint32_t b) {
                 return (float)((double)(r[b * 2] - r[a * 2]) * m_timestampPeriodNs * 1e-6);
             };
+            m_nnGpuMsLast = ms(0, kNNTimestamps - 1);
             smooth(m_nnGpuMs, ms(0, kNNTimestamps - 1));
             for (uint32_t i = 0; i < kNNPasses; ++i) smooth(m_nnPassMs[i], ms(i, i + 1));
         }
@@ -2120,6 +2041,33 @@ void VulkanRTPath::CreateAndAllocateBuffer(VkDeviceSize size,
     if (vkAllocateMemory(m_device, &alloc, nullptr, &outMemory) != VK_SUCCESS)
         ERROR_AND_DIE("VulkanRTPath::CreateAndAllocateBuffer: vkAllocateMemory failed");
     vkBindBufferMemory(m_device, outBuffer, outMemory, 0);
+}
+
+// GPU-read-only data: staged into DEVICE_LOCAL. FindMemoryType's first HOST_VISIBLE|COHERENT
+// match is system RAM, so shaders reading it pay PCIe latency on every fetch.
+void VulkanRTPath::CreateDeviceLocalBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const void* data,
+                                           VkBuffer& outBuffer, VkDeviceMemory& outMemory)
+{
+    VkBuffer       staging    = VK_NULL_HANDLE;
+    VkDeviceMemory stagingMem = VK_NULL_HANDLE;
+    CreateAndAllocateBuffer(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                            staging, stagingMem);
+    void* mapped = nullptr;
+    vkMapMemory(m_device, stagingMem, 0, size, 0, &mapped);
+    memcpy(mapped, data, (size_t)size);
+    vkUnmapMemory(m_device, stagingMem);
+
+    CreateAndAllocateBuffer(size, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, outBuffer, outMemory);
+
+    VkCommandBuffer cmd = BeginOneShotCmd();
+    VkBufferCopy region{ 0, 0, size };
+    vkCmdCopyBuffer(cmd, staging, outBuffer, 1, &region);
+    EndAndSubmitOneShotCmd(cmd);
+
+    vkDestroyBuffer(m_device, staging, nullptr);
+    vkFreeMemory(m_device, stagingMem, nullptr);
 }
 
 VkCommandBuffer VulkanRTPath::BeginOneShotCmd()
