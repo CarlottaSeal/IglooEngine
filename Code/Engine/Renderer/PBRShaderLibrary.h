@@ -82,5 +82,93 @@ float3 EnvBRDFApprox(float3 F0, float roughness, float NdotV)
     return F0 * AB.x + AB.y;
 }
 
+// Equirectangular environment lookup in engine space (X forward, Y left, Z up).
+// Must match EnvironmentMap.cpp: u runs to the right of the panorama (toward -Y), v = 0 at +Z.
+float2 EquirectUV(float3 dir)
+{
+    float u = 0.5 - atan2(dir.y, dir.x) / (2.0 * PBR_PI);
+    float v = acos(clamp(dir.z, -1.0, 1.0)) / PBR_PI;
+    return float2(u, v);
+}
+
+// Order-2 SH irradiance, coefficients pre-scaled by the cosine lobe and 1/pi (see EnvironmentMap.cpp)
+float3 EvaluateIrradianceSH(float4 sh[9], float3 n)
+{
+    float3 e = sh[0].rgb * 0.282095
+             + sh[1].rgb * 0.488603 * n.y
+             + sh[2].rgb * 0.488603 * n.z
+             + sh[3].rgb * 0.488603 * n.x
+             + sh[4].rgb * 1.092548 * n.x * n.y
+             + sh[5].rgb * 1.092548 * n.y * n.z
+             + sh[6].rgb * 0.315392 * (3.0 * n.z * n.z - 1.0)
+             + sh[7].rgb * 1.092548 * n.x * n.z
+             + sh[8].rgb * 0.546274 * (n.x * n.x - n.y * n.y);
+    return max(e, 0.0);
+}
+
+float3 ToneMapACES(float3 c)
+{
+    return saturate((c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14));
+}
+
+#endif
+)";
+
+// Served as #include "Engine/PBREnvironment.hlsli": PBRMaterialConstants at b13 (environment fields included),
+// the bindless texture table at t0 and the wrap sampler at s3. Forward PBR uses it per draw;
+// a deferred pass gets the environment fields from DX12Renderer::RenderingCompositePass.
+static const char* const s_pbrEnvironmentLibrarySource = R"(
+#ifndef ENGINE_PBR_ENVIRONMENT_HLSLI
+#define ENGINE_PBR_ENVIRONMENT_HLSLI
+
+#include "Engine/PBR.hlsli"
+
+cbuffer PBRMaterialConstants : register(b13)
+{
+    int PbrBaseColorId;
+    int PbrNormalId;
+    int PbrMetalRoughId;
+    int PbrOcclusionId;
+    float4 PbrBaseColorFactor;
+    float PbrMetallicFactor;
+    float PbrRoughnessFactor;
+    float PbrNormalScale;
+    float PbrOcclusionStrength;
+    float PbrAlphaCutoff;
+    int PbrEmissiveId;
+    int EnvRadianceId;
+    float EnvMaxMip;
+    float3 PbrEmissiveFactor;
+    float EnvIntensity;
+    float4 EnvIrradianceSH[9];
+}
+
+Texture2D g_textures[200] : register(t0);
+SamplerState g_wrapSampler : register(s3);
+
+bool HasEnvironment()
+{
+    return EnvRadianceId >= 0;
+}
+
+float3 SampleEnvironment(float3 dir, float mip)
+{
+    return g_textures[EnvRadianceId].SampleLevel(g_wrapSampler, EquirectUV(dir), mip).rgb * EnvIntensity;
+}
+
+// Diffuse SH irradiance plus split-sum specular. Without an environment map this is a flat grey ambient.
+float3 EvaluateEnvironmentLighting(PBRSurface s, float occlusion)
+{
+    float3 F0 = lerp(0.04, s.BaseColor, s.Metallic);
+    float3 diffuseColor = s.BaseColor * (1.0 - s.Metallic);
+    float3 specularWeight = EnvBRDFApprox(F0, s.Roughness, saturate(dot(s.N, s.V)));
+    if (!HasEnvironment())
+        return 0.2 * (diffuseColor + specularWeight) * occlusion;
+
+    float3 irradiance = EvaluateIrradianceSH(EnvIrradianceSH, s.N) * EnvIntensity;
+    float3 prefiltered = SampleEnvironment(reflect(-s.V, s.N), s.Roughness * EnvMaxMip);
+    return (diffuseColor * irradiance + prefiltered * specularWeight) * occlusion;
+}
+
 #endif
 )";

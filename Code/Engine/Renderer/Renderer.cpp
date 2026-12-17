@@ -957,6 +957,22 @@ void Renderer::DrawPBRMeshInstanced(StaticMesh const* mesh, uint32_t startInstan
 #endif
 }
 
+void Renderer::SetEnvironmentMap(EnvironmentMap const* environment)
+{
+#ifdef ENGINE_DX12_RENDERER
+	m_dx12Renderer->SetEnvironmentMap(environment);
+#else
+	UNUSED(environment);
+#endif
+}
+
+void Renderer::DrawEnvironmentBackground()
+{
+#ifdef ENGINE_DX12_RENDERER
+	m_dx12Renderer->DrawEnvironmentBackground();
+#endif
+}
+
 void Renderer::SetShadowConstants(const Mat44& lightViewProjectionMatrix)
 {
 	#ifdef ENGINE_DX11_RENDERER

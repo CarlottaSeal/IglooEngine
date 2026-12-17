@@ -26,7 +26,7 @@ SamplerState g_wrapSampler : register(s3);
 
 PSOutput PBRGBufferPS(VSOutput input, bool isFrontFace : SV_IsFrontFace)
 {
-    PSOutput output;
+    PSOutput output = (PSOutput)0;
     float2 uv = input.TexCoord;
 
     float4 baseColor = g_textures[PbrBaseColorId].Sample(g_wrapSampler, uv);
@@ -53,7 +53,6 @@ PSOutput PBRGBufferPS(VSOutput input, bool isFrontFace : SV_IsFrontFace)
     output.Material.b = lerp(1.0, occlusion, PbrOcclusionStrength);
     output.Material.a = GBUFFER_SHADING_PBR;
 
-    output.WorldPos = float4(input.WorldPos, 1.0);
     return output;
 }
 )";

@@ -378,6 +378,7 @@
     <ClCompile Include="Core\NetworkSystem.cpp" />
     <ClCompile Include="Core\Rgba8.cpp" />
     <ClCompile Include="Core\GLTFLoader.cpp" />
+    <ClCompile Include="Renderer\EnvironmentMap.cpp" />
     <ClCompile Include="Core\StaticMesh.cpp" />
     <ClCompile Include="Core\StaticmeshCache.cpp" />
     <ClCompile Include="Core\StaticMeshUtils.cpp" />
@@ -528,6 +529,7 @@
     <ClInclude Include="Core\NetworkSystem.h" />
     <ClInclude Include="Core\Rgba8.hpp" />
     <ClInclude Include="Core\GLTFLoader.h" />
+    <ClInclude Include="Renderer\EnvironmentMap.hpp" />
     <ClInclude Include="Core\StaticMesh.h" />
     <ClInclude Include="Core\StaticmeshCache.h" />
     <ClInclude Include="Core\StaticMeshUtils.h" />
@@ -601,6 +603,7 @@
     <ClInclude Include="Renderer\SDFTexture3D.h" />
     <ClInclude Include="Renderer\Shader.hpp" />
     <ClInclude Include="Renderer\PBRShaderLibrary.h" />
+    <ClInclude Include="Renderer\PBRForwardShader.h" />
     <ClInclude Include="Renderer\ShaderIncludeHandler.h" />
     <ClInclude Include="Renderer\SimpleTriangleFont.hpp" />
     <ClInclude Include="Renderer\SpriteAnimDefinition.hpp" />

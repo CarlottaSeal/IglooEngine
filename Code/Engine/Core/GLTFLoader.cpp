@@ -89,6 +89,25 @@ namespace
 		unsigned int indexTotal = 0;
 	};
 
+	// Untextured or degenerate-UV meshes come out of tangent generation with zero tangents,
+	// which the shader would normalize into NaN
+	void OrthonormalizeTangentFrame(Vertex_PCUTBN& v)
+	{
+		Vec3 const& n = v.m_normal;
+		Vec3 t = v.m_tangent - n * DotProduct3D(n, v.m_tangent);
+		if (t.GetLengthSquared() < 1e-12f)
+		{
+			Vec3 axis = fabsf(n.z) < 0.999f ? Vec3(0.f, 0.f, 1.f) : Vec3(1.f, 0.f, 0.f);
+			t = CrossProduct3D(axis, n);
+		}
+		t = t.GetNormalized();
+		Vec3 bitangent = CrossProduct3D(n, t);
+		if (DotProduct3D(bitangent, v.m_bitangent) < 0.f)
+			bitangent = -bitangent;
+		v.m_tangent = t;
+		v.m_bitangent = bitangent;
+	}
+
 	void AppendPrimitive(GeometryBuilder& b, cgltf_primitive const& prim, NodeXform const& x)
 	{
 		if (prim.type != cgltf_primitive_type_triangles)
@@ -195,6 +214,8 @@ namespace
 		}
 		if (!(tan && nrm))
 			ComputeTangentsBitangentsIndexed(primVerts, primIndices);
+		for (Vertex_PCUTBN& v : primVerts)
+			OrthonormalizeTangentFrame(v);
 
 		if (!b.flipUV)
 		{
@@ -389,6 +410,10 @@ bool LoadGLTFMaterials(Renderer* renderer, std::string const& path, std::vector<
 		mat.m_occlusion = textures.Get(src.occlusion_texture);
 		if (mat.m_occlusion)
 			mat.m_occlusionStrength = src.occlusion_texture.scale;
+		mat.m_emissive = textures.Get(src.emissive_texture);
+		float emissiveStrength = src.has_emissive_strength ? src.emissive_strength.emissive_strength : 1.f;
+		for (int c = 0; c < 3; ++c)
+			mat.m_emissiveFactor[c] = src.emissive_factor[c] * emissiveStrength;
 
 		// Deferred has no blending: BLEND is cut out like MASK
 		if (src.alpha_mode == cgltf_alpha_mode_mask)

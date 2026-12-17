@@ -64,12 +64,14 @@ struct PBRMaterial
     Texture* m_normal = nullptr;
     Texture* m_metalRough = nullptr;  // G = roughness, B = metallic
     Texture* m_occlusion = nullptr;   // R = occlusion, often the same texture as m_metalRough
+    Texture* m_emissive = nullptr;    // sRGB
 
     float m_baseColorFactor[4] = { 1.f, 1.f, 1.f, 1.f };
     float m_metallicFactor = 1.f;
     float m_roughnessFactor = 1.f;
     float m_normalScale = 1.f;
     float m_occlusionStrength = 1.f;
+    float m_emissiveFactor[3] = { 0.f, 0.f, 0.f };
     float m_alphaCutoff = 0.f;
     bool m_doubleSided = false;
 };

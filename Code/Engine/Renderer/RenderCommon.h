@@ -236,7 +236,15 @@ struct PBRMaterialConstants
     float OcclusionStrength = 1.f;
 
     float AlphaCutoff = 0.f;  // 0 = opaque
-    float Padding[3] = {};
+    int EmissiveId = 0;
+    // Environment lighting rides along here so the forward pass needs no extra root CBV
+    int EnvRadianceId = -1;   // -1 = no environment map, flat ambient instead
+    float EnvMaxMip = 0.f;
+
+    float EmissiveFactor[3] = {};
+    float EnvIntensity = 1.f;
+
+    float EnvIrradianceSH[9][4] = {};  // already divided by pi, w unused
 };
 
 enum PrimitiveTopology

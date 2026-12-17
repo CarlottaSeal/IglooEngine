@@ -47,11 +47,17 @@ HRESULT ShaderIncludeHandler::Open(D3D_INCLUDE_TYPE includeType, LPCSTR pFileNam
     
     std::string fileName = NormalizePath(pFileName);
 
+    char const* engineSource = nullptr;
     if (fileName == "Engine/PBR.hlsli")
+        engineSource = s_pbrShaderLibrarySource;
+    else if (fileName == "Engine/PBREnvironment.hlsli")
+        engineSource = s_pbrEnvironmentLibrarySource;
+
+    if (engineSource)
     {
-        size_t size = strlen(s_pbrShaderLibrarySource);
+        size_t size = strlen(engineSource);
         char* buffer = new char[size];
-        memcpy(buffer, s_pbrShaderLibrarySource, size);
+        memcpy(buffer, engineSource, size);
         *ppData = buffer;
         *pBytes = (UINT)size;
         m_currentFileStack.push(fileName);

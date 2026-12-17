@@ -20,6 +20,7 @@ class BVH;
 class SDFTexture3D;
 class StaticMesh;
 struct PBRMaterial;
+class EnvironmentMap;
 
 using Microsoft::WRL::ComPtr;
 
@@ -189,6 +190,9 @@ public:
 		int indexCount, uint32_t startInstance, uint32_t instanceCount, int startIndex = 0);
 	void SetPBRMaterialConstants(PBRMaterial const& material);
 	void DrawPBRMeshInstanced(StaticMesh const* mesh, uint32_t startInstance, uint32_t instanceCount);
+	void SetEnvironmentMap(EnvironmentMap const* environment);
+	void DrawEnvironmentBackground();
+	Texture* CreateHDRTexture(std::vector<std::vector<float>> const& mipsRGBA, int width, int height, std::string const& name);
 
 	// Accessors for shadow pass instanced batching
 	uint32_t GetInstanceDataCount() const { return m_instanceDataCount; }
@@ -197,6 +201,7 @@ public:
 
 private:
 	static int TextureIdOr(Texture const* texture, int fallback);
+	void SetEnvironmentConstants(PBRMaterialConstants& constants) const;
 	void RenderGpuTimingsImGui();
 	void WaitForPreviousFrame(); //wait until gpu is finished with command list
 	void WaitForComputeQueue();
@@ -395,6 +400,9 @@ protected:
 	Shader* m_desiredShader = nullptr;
 	Shader* m_defaultGBufferShader = nullptr;
 	Shader* m_pbrGBufferShader = nullptr;
+	Shader* m_pbrForwardShader = nullptr;
+	Shader* m_pbrSkyShader = nullptr;
+	EnvironmentMap const* m_environment = nullptr;
 
 	bool m_forwardPassActive = false;
 	std::map<int, ID3D12PipelineState*> m_pipelineStatesConfiguration; //Graphics PSO
