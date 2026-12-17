@@ -137,6 +137,8 @@ public:
     float GetNeuralDenoiseMsLast() const { return m_nnGpuMsLast; }
     // conv_in, mid1, mid2, mid3, apply, temporal; smoothed like the total.
     const float* GetNeuralDenoisePassMs() const { return m_nnPassMs; }
+    const float* GetNeuralDenoisePassMsLast() const { return m_nnPassMsLast; }
+    uint32_t     GetNeuralDenoiseSamples() const { return m_nnSamples; }
 
     VkImage     GetOutputImage() const { return m_outputImage; }
     VkImageView GetOutputImageView() const { return m_outputImageView; }
@@ -295,6 +297,8 @@ private:
     uint32_t              m_nnFrame          = 0;
     float                 m_nnGpuMs          = 0.f;
     float                 m_nnPassMs[kNNPasses] = {};
+    float                 m_nnPassMsLast[kNNPasses] = {};
+    uint32_t              m_nnSamples        = 0;   // readbacks that were ready
     float                 m_timestampPeriodNs = 1.f;
     VkQueryPool           m_rtQueries        = VK_NULL_HANDLE;  // start/end of TraceRays per frame slot
     uint32_t              m_rtFrame          = 0;

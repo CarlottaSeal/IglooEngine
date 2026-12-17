@@ -1885,7 +1885,8 @@ void VulkanRTPath::RunNeuralDenoise(VkCommandBuffer cmd)
             };
             m_nnGpuMsLast = ms(0, kNNTimestamps - 1);
             smooth(m_nnGpuMs, ms(0, kNNTimestamps - 1));
-            for (uint32_t i = 0; i < kNNPasses; ++i) smooth(m_nnPassMs[i], ms(i, i + 1));
+            for (uint32_t i = 0; i < kNNPasses; ++i) { m_nnPassMsLast[i] = ms(i, i + 1); smooth(m_nnPassMs[i], m_nnPassMsLast[i]); }
+            ++m_nnSamples;
         }
     }
     ++m_nnFrame;
