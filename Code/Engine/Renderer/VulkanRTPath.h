@@ -94,6 +94,7 @@ public:
 
     // 8 floats per light: vec4(pos.xyz, intensity), vec4(color.rgb, _pad).
     void SetLights(const float* lightData, uint32_t numLights);
+    void SetGIMode(uint32_t mode) { m_giMode = mode; }
 
     void RecreateOutput(uint32_t width, uint32_t height);
 
@@ -213,6 +214,12 @@ private:
     VkBuffer       m_reservoirBuf2   = VK_NULL_HANDLE;
     VkDeviceMemory m_reservoirMem2   = VK_NULL_HANDLE;
 
+    // ReSTIR GI reservoirs, same 48 B/pixel ping-pong as DI.
+    VkBuffer       m_giReservoirBuf  = VK_NULL_HANDLE;
+    VkDeviceMemory m_giReservoirMem  = VK_NULL_HANDLE;
+    VkBuffer       m_giReservoirBuf2 = VK_NULL_HANDLE;
+    VkDeviceMemory m_giReservoirMem2 = VK_NULL_HANDLE;
+
     struct LoadedTexture {
         VkImage        image = VK_NULL_HANDLE;
         VkDeviceMemory mem   = VK_NULL_HANDLE;
@@ -273,6 +280,7 @@ private:
     uint32_t              m_nnLastFrameId    = 0;  // history is dropped if a frame was skipped
     bool                  m_nnHistValid      = false;
     uint32_t              m_frameId          = 0;  // from UpdateCameraVectors
+    uint32_t              m_giMode           = 0;  // camera UBO misc.z
     VkDescriptorPool      m_nnDescPool       = VK_NULL_HANDLE;
     VkDescriptorSet       m_nnSet[2]         = {};
     VkBuffer              m_nnAct[2]         = {};

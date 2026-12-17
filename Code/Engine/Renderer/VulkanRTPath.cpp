@@ -99,6 +99,14 @@ void VulkanRTPath::Shutdown()
     m_reservoirMem  = VK_NULL_HANDLE;
     m_reservoirBuf2 = VK_NULL_HANDLE;
     m_reservoirMem2 = VK_NULL_HANDLE;
+    if (m_giReservoirBuf)  vkDestroyBuffer(m_device, m_giReservoirBuf, nullptr);
+    if (m_giReservoirMem)  vkFreeMemory(m_device, m_giReservoirMem, nullptr);
+    if (m_giReservoirBuf2) vkDestroyBuffer(m_device, m_giReservoirBuf2, nullptr);
+    if (m_giReservoirMem2) vkFreeMemory(m_device, m_giReservoirMem2, nullptr);
+    m_giReservoirBuf  = VK_NULL_HANDLE;
+    m_giReservoirMem  = VK_NULL_HANDLE;
+    m_giReservoirBuf2 = VK_NULL_HANDLE;
+    m_giReservoirMem2 = VK_NULL_HANDLE;
 
     if (m_oneShotPool) vkDestroyCommandPool(m_device, m_oneShotPool, nullptr);
     m_oneShotPool = VK_NULL_HANDLE;
@@ -385,8 +393,8 @@ void VulkanRTPath::CreateRTPipeline(const char* rgenSpvPath,
     // 7: bindless textures, 8: matTexSlot, 9: uvCoords, 10: uvIndices,
     // 11: matNormalSlot, 12: lights, 13/14: reservoirs ping-pong,
     // 15: noisy demodulated light, 16: albedo G-buffer,
-    // 17: per-pixel material id, 18: depth.
-    constexpr uint32_t kBindingCount = 19;
+    // 17: per-pixel material id, 18: depth, 19/20: GI reservoirs ping-pong.
+    constexpr uint32_t kBindingCount = 21;
     VkDescriptorSetLayoutBinding bindings[kBindingCount]{};
     bindings[0].binding         = 0;
     bindings[0].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -459,6 +467,13 @@ void VulkanRTPath::CreateRTPipeline(const char* rgenSpvPath,
     bindings[18].descriptorCount = 1;
     bindings[18].stageFlags      = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR
                                  | VK_SHADER_STAGE_MISS_BIT_KHR;
+
+    for (int b = 19; b <= 20; ++b) {
+        bindings[b].binding         = (uint32_t)b;
+        bindings[b].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[b].descriptorCount = 1;
+        bindings[b].stageFlags      = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+    }
 
     // Texture array slots may be unbound (Sponza has fewer than kMaxRTTextures);
     // PARTIALLY_BOUND_BIT lets validation accept that.
@@ -559,7 +574,7 @@ void VulkanRTPath::CreateRTPipeline(const char* rgenSpvPath,
     poolSizes[0].type            = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;              poolSizes[0].descriptorCount = 5;
     poolSizes[1].type            = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR; poolSizes[1].descriptorCount = 1;
     poolSizes[2].type            = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;             poolSizes[2].descriptorCount = 1;
-    poolSizes[3].type            = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;             poolSizes[3].descriptorCount = 11;
+    poolSizes[3].type            = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;             poolSizes[3].descriptorCount = 13;
     poolSizes[4].type            = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;     poolSizes[4].descriptorCount = kMaxRTTextures;
 
     VkDescriptorPoolCreateInfo poolCi{};
@@ -1040,7 +1055,8 @@ void VulkanRTPath::UpdateDescriptors(const VulkanTLAS& tlas, const VulkanBLAS& g
 
     // Bindings 7..10 are owned by SetTextures / SetUVs and may be unbound
     // until those are called. Skip writes for any that aren't ready yet.
-    if (!m_textures.empty() && m_matTexSlotBuf && m_uvCoordsBuf && m_uvIdxBuf && m_matNormalSlotBuf && m_lightsBuf && m_reservoirBuf && m_reservoirBuf2)
+    if (!m_textures.empty() && m_matTexSlotBuf && m_uvCoordsBuf && m_uvIdxBuf && m_matNormalSlotBuf && m_lightsBuf && m_reservoirBuf && m_reservoirBuf2
+        && m_giReservoirBuf && m_giReservoirBuf2)
     {
         std::vector<VkDescriptorImageInfo> texInfos(m_textures.size());
         for (size_t i = 0; i < m_textures.size(); ++i) {
@@ -1055,6 +1071,8 @@ void VulkanRTPath::UpdateDescriptors(const VulkanTLAS& tlas, const VulkanBLAS& g
         VkDescriptorBufferInfo lightsInfo{ m_lightsBuf, 0, VK_WHOLE_SIZE };
         VkDescriptorBufferInfo reservoirInfo { m_reservoirBuf,  0, VK_WHOLE_SIZE };
         VkDescriptorBufferInfo reservoirInfo2{ m_reservoirBuf2, 0, VK_WHOLE_SIZE };
+        VkDescriptorBufferInfo giResInfo { m_giReservoirBuf,  0, VK_WHOLE_SIZE };
+        VkDescriptorBufferInfo giResInfo2{ m_giReservoirBuf2, 0, VK_WHOLE_SIZE };
         VkDescriptorImageInfo historyInfo{};
         historyInfo.imageView   = m_historyImageView;
         historyInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1068,7 +1086,7 @@ void VulkanRTPath::UpdateDescriptors(const VulkanTLAS& tlas, const VulkanBLAS& g
         depthInfo.imageView     = m_depthImageView;
         depthInfo.imageLayout   = VK_IMAGE_LAYOUT_GENERAL;
 
-        VkWriteDescriptorSet extraWrites[12]{};
+        VkWriteDescriptorSet extraWrites[14]{};
         extraWrites[0].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         extraWrites[0].dstSet          = m_descriptorSet;
         extraWrites[0].dstBinding      = 7;
@@ -1153,7 +1171,21 @@ void VulkanRTPath::UpdateDescriptors(const VulkanTLAS& tlas, const VulkanBLAS& g
         extraWrites[11].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         extraWrites[11].pImageInfo      = &depthInfo;
 
-        vkUpdateDescriptorSets(m_device, 12, extraWrites, 0, nullptr);
+        extraWrites[12].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        extraWrites[12].dstSet          = m_descriptorSet;
+        extraWrites[12].dstBinding      = 19;
+        extraWrites[12].descriptorCount = 1;
+        extraWrites[12].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        extraWrites[12].pBufferInfo     = &giResInfo;
+
+        extraWrites[13].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        extraWrites[13].dstSet          = m_descriptorSet;
+        extraWrites[13].dstBinding      = 20;
+        extraWrites[13].descriptorCount = 1;
+        extraWrites[13].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        extraWrites[13].pBufferInfo     = &giResInfo2;
+
+        vkUpdateDescriptorSets(m_device, 14, extraWrites, 0, nullptr);
     }
 }
 
@@ -1168,9 +1200,10 @@ void VulkanRTPath::UpdateCameraVectors(const float eye[3],
 {
     if (!m_cameraUBOMapped) return;
     m_frameId = frameId;
-    union { uint32_t u; float f; } u2f0, u2f1;
+    union { uint32_t u; float f; } u2f0, u2f1, u2f2;
     u2f0.u = frameId   | 0x40000000u;
     u2f1.u = numLights | 0x40000000u;
+    u2f2.u = m_giMode  | 0x40000000u;
 
     // First frame: prev = current (no real history); afterward use cache.
     const float* peye   = m_havePrevCam ? m_prevEye     : eye;
@@ -1185,7 +1218,7 @@ void VulkanRTPath::UpdateCameraVectors(const float eye[3],
         forward[0], forward[1], forward[2], fovTan,
         right[0],   right[1],   right[2],   0.f,
         up[0],      up[1],      up[2],      0.f,
-        u2f0.f,     u2f1.f,     0.f,        0.f,
+        u2f0.f,     u2f1.f,     u2f2.f,     0.f,
         peye[0],    peye[1],    peye[2],    pAspect,
         pfwd[0],    pfwd[1],    pfwd[2],    pFovTan,
         prgt[0],    prgt[1],    prgt[2],    0.f,
@@ -1527,10 +1560,24 @@ void VulkanRTPath::CreateOutputImage(uint32_t width, uint32_t height)
     CreateAndAllocateBuffer(reservoirSize, resUsage,
                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                             m_reservoirBuf2, m_reservoirMem2);
+
+    if (m_giReservoirBuf)  { vkDestroyBuffer(m_device, m_giReservoirBuf,  nullptr); m_giReservoirBuf  = VK_NULL_HANDLE; }
+    if (m_giReservoirMem)  { vkFreeMemory(m_device, m_giReservoirMem,  nullptr);    m_giReservoirMem  = VK_NULL_HANDLE; }
+    if (m_giReservoirBuf2) { vkDestroyBuffer(m_device, m_giReservoirBuf2, nullptr); m_giReservoirBuf2 = VK_NULL_HANDLE; }
+    if (m_giReservoirMem2) { vkFreeMemory(m_device, m_giReservoirMem2, nullptr);    m_giReservoirMem2 = VK_NULL_HANDLE; }
+    // GI: 12 ints { xs.xyz, wsum, ns.xyz, M, Lo.xyz, pHat-at-acceptance }.
+    CreateAndAllocateBuffer(reservoirSize, resUsage,
+                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                            m_giReservoirBuf, m_giReservoirMem);
+    CreateAndAllocateBuffer(reservoirSize, resUsage,
+                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                            m_giReservoirBuf2, m_giReservoirMem2);
     {
         VkCommandBuffer initCmd = BeginOneShotCmd();
-        vkCmdFillBuffer(initCmd, m_reservoirBuf,  0, reservoirSize, 0u);
-        vkCmdFillBuffer(initCmd, m_reservoirBuf2, 0, reservoirSize, 0u);
+        vkCmdFillBuffer(initCmd, m_reservoirBuf,    0, reservoirSize, 0u);
+        vkCmdFillBuffer(initCmd, m_reservoirBuf2,   0, reservoirSize, 0u);
+        vkCmdFillBuffer(initCmd, m_giReservoirBuf,  0, reservoirSize, 0u);
+        vkCmdFillBuffer(initCmd, m_giReservoirBuf2, 0, reservoirSize, 0u);
         EndAndSubmitOneShotCmd(initCmd);
     }
 
