@@ -4,6 +4,7 @@
 #include <filesystem>  // C++17
 #include "Engine/Core/EngineCommon.hpp"
 #include "Engine/Core/ErrorWarningAssert.hpp"
+#include "Engine/Renderer/PBRShaderLibrary.h"
 
 ShaderIncludeHandler::ShaderIncludeHandler(const std::string& baseDirectory)
     : m_baseDirectory(NormalizePath(baseDirectory))
@@ -45,6 +46,18 @@ HRESULT ShaderIncludeHandler::Open(D3D_INCLUDE_TYPE includeType, LPCSTR pFileNam
     UNUSED(pParentData);
     
     std::string fileName = NormalizePath(pFileName);
+
+    if (fileName == "Engine/PBR.hlsli")
+    {
+        size_t size = strlen(s_pbrShaderLibrarySource);
+        char* buffer = new char[size];
+        memcpy(buffer, s_pbrShaderLibrarySource, size);
+        *ppData = buffer;
+        *pBytes = (UINT)size;
+        m_currentFileStack.push(fileName);
+        return S_OK;
+    }
+
     std::string fullPath;
     bool found = false;
     

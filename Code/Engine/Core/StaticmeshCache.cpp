@@ -6,6 +6,7 @@
 #include "Engine/Core/ErrorWarningAssert.hpp"
 #include "Engine/Core/XmlUtils.hpp"
 #include "Engine/Core/StaticMeshUtils.h"
+#include "Engine/Core/GLTFLoader.h"
 #include "Engine/Core/Image.hpp"
 #include <filesystem>
 
@@ -90,6 +91,25 @@ bool StaticMeshCache::ApplyToMesh(StaticMesh* mesh, int meshID) const
         ERROR_RECOVERABLE("ApplyToMesh: cache is invalid");
         return false;
     }
+
+    // Submesh ranges are not in the cache file; rebuild them from the glTF and make sure they still fit
+    {
+        XmlDocument meshDefDoc;
+        std::string xmlFile = m_xmlPath.substr(0, m_xmlPath.find_last_of('.')) + ".xml";
+        if (meshDefDoc.LoadFile(xmlFile.c_str()) == XmlResult::XML_SUCCESS &&
+            ParseXmlAttribute(*meshDefDoc.RootElement(), "pbr", false))
+        {
+            if (!LoadGLTFGeometry(m_xmlPath, false, nullptr, nullptr, mesh->m_subMeshes))
+                return false;
+            SubMesh const& last = mesh->m_subMeshes.back();
+            if (last.m_indexStart + last.m_indexCount != m_indices.size())
+            {
+                mesh->m_subMeshes.clear();
+                return false;
+            }
+        }
+    }
+
     mesh->m_verts = m_vertices;
     mesh->m_indices = m_indices;
     
@@ -232,7 +252,11 @@ bool StaticMeshCache::ApplyToMesh(StaticMesh* mesh, int meshID) const
             if (!shaderName.empty())
                 mesh->m_shader = g_theRenderer->CreateOrGetShader(shaderName.c_str(), VertexType::VERTEX_PCUTBN);
 
-            if (EndsWith(m_xmlPath, ".glb"))
+            if (mesh->IsPBR())
+            {
+                mesh->LoadPBRMaterials(g_theRenderer);
+            }
+            else if (EndsWith(m_xmlPath, ".glb"))
             {
                 Image* diffuseI = LoadImageDueToGLTFData(LoadGLTFDataFromFile(m_xmlPath), GLBChannel::Albedo, m_xmlPath);
                 if (diffuseI)

@@ -377,6 +377,7 @@
     <ClCompile Include="Core\NamedStrings.cpp" />
     <ClCompile Include="Core\NetworkSystem.cpp" />
     <ClCompile Include="Core\Rgba8.cpp" />
+    <ClCompile Include="Core\GLTFLoader.cpp" />
     <ClCompile Include="Core\StaticMesh.cpp" />
     <ClCompile Include="Core\StaticmeshCache.cpp" />
     <ClCompile Include="Core\StaticMeshUtils.cpp" />
@@ -526,6 +527,7 @@
     <ClInclude Include="Core\NamedStrings.hpp" />
     <ClInclude Include="Core\NetworkSystem.h" />
     <ClInclude Include="Core\Rgba8.hpp" />
+    <ClInclude Include="Core\GLTFLoader.h" />
     <ClInclude Include="Core\StaticMesh.h" />
     <ClInclude Include="Core\StaticmeshCache.h" />
     <ClInclude Include="Core\StaticMeshUtils.h" />
@@ -589,6 +591,7 @@
     <ClInclude Include="Renderer\DXR\DXRAcceleration.h" />
     <ClInclude Include="Renderer\GIVisualization.h" />
     <ClInclude Include="Renderer\GI\DefaultGBufferShader.h" />
+    <ClInclude Include="Renderer\GI\PBRGBufferShader.h" />
     <ClInclude Include="Renderer\GI\GBufferData.h" />
     <ClInclude Include="Renderer\GI\GISystem.h" />
     <ClInclude Include="Renderer\HelperFunctionLib.h" />
@@ -597,6 +600,7 @@
     <ClInclude Include="Renderer\Renderer.hpp" />
     <ClInclude Include="Renderer\SDFTexture3D.h" />
     <ClInclude Include="Renderer\Shader.hpp" />
+    <ClInclude Include="Renderer\PBRShaderLibrary.h" />
     <ClInclude Include="Renderer\ShaderIncludeHandler.h" />
     <ClInclude Include="Renderer\SimpleTriangleFont.hpp" />
     <ClInclude Include="Renderer\SpriteAnimDefinition.hpp" />

@@ -49,6 +49,31 @@ struct MtlInfo
 	std::string m_opacityMap;       
 };
 
+// Index range of one glTF primitive inside the mesh's shared VB/IB.
+struct SubMesh
+{
+    unsigned int m_indexStart = 0;
+    unsigned int m_indexCount = 0;
+    int m_materialIndex = 0;
+};
+
+// glTF metallic-roughness material. Null textures fall back to the renderer's defaults.
+struct PBRMaterial
+{
+    Texture* m_baseColor = nullptr;   // sRGB
+    Texture* m_normal = nullptr;
+    Texture* m_metalRough = nullptr;  // G = roughness, B = metallic
+    Texture* m_occlusion = nullptr;   // R = occlusion, often the same texture as m_metalRough
+
+    float m_baseColorFactor[4] = { 1.f, 1.f, 1.f, 1.f };
+    float m_metallicFactor = 1.f;
+    float m_roughnessFactor = 1.f;
+    float m_normalScale = 1.f;
+    float m_occlusionStrength = 1.f;
+    float m_alphaCutoff = 0.f;
+    bool m_doubleSided = false;
+};
+
 class StaticMesh
 {
 public:
@@ -72,6 +97,9 @@ public:
 	void BuildBVH(float scale = 1.0f);
 	bool HasBVH(float scale = 1.0f) const;
 	const BVH* GetBVH(float scale = 1.0f) const;
+
+	bool IsPBR() const { return !m_subMeshes.empty(); }
+	void LoadPBRMaterials(Renderer* renderer);
 
 	SDFTexture3D* GetSDF(float scale) const;
 	//MeshSDFData GetMeshSDFData(float scale) const;
@@ -121,4 +149,8 @@ public:
 	// scale → sdfResourceID 
     std::map<float, SDFTexture3D*> m_sdfsByScale;
     //std::map<float, MeshSDFData*> m_sdfsByScale;
+
+    // PBR channel, filled only when the mesh XML sets pbr="true"
+    std::vector<SubMesh> m_subMeshes;
+    std::vector<PBRMaterial> m_pbrMaterials;
 };

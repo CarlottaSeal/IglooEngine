@@ -16,6 +16,8 @@
 #include "Engine/Renderer/SpriteDefinition.hpp"
 #include "Engine/Renderer/RenderCommon.h"
 #include "Engine/Renderer/GI/DefaultGBufferShader.h"
+#include "Engine/Renderer/GI/PBRGBufferShader.h"
+#include "Engine/Core/StaticMesh.h"
 #include "Engine/Core/DebugRenderSystem.hpp"
 #include "Engine/Core/AutomatedTesting.hpp"
 #include "Engine/Core/Image.hpp"
@@ -1225,7 +1227,7 @@ D3D12_GPU_VIRTUAL_ADDRESS DX12Renderer::GetInstanceBufferGPUAddress() const
 }
 
 void DX12Renderer::DrawIndexedInstancedBatch(VertexBuffer* vbo, IndexBuffer* ibo,
-	int indexCount, uint32_t startInstance, uint32_t instanceCount)
+	int indexCount, uint32_t startInstance, uint32_t instanceCount, int startIndex)
 {
 	SetGraphicsStatesIfChanged();
 	BindVertexBuffer(vbo);
@@ -1239,8 +1241,57 @@ void DX12Renderer::DrawIndexedInstancedBatch(VertexBuffer* vbo, IndexBuffer* ibo
 	// SV_InstanceID always starts at 0 per draw call
 	m_commandList->SetGraphicsRoot32BitConstant(31, startInstance, 0);
 
-	m_commandList->DrawIndexedInstanced(indexCount, instanceCount, 0, 0, 0);
+	m_commandList->DrawIndexedInstanced(indexCount, instanceCount, startIndex, 0, 0);
 	m_currentDrawIndex++;
+}
+
+// Card capture constant buffers hold 256 entries (see the constant buffer creation loop)
+static constexpr int MAX_CARD_CAPTURE_DRAWS = 256;
+
+int DX12Renderer::TextureIdOr(Texture const* texture, int fallback)
+{
+	return texture ? texture->m_textureDescIndex : fallback;
+}
+
+void DX12Renderer::SetPBRMaterialConstants(PBRMaterial const& material)
+{
+	PBRMaterialConstants constants;
+	constants.BaseColorId = TextureIdOr(material.m_baseColor, 0);
+	constants.NormalId = TextureIdOr(material.m_normal, 1);
+	constants.MetalRoughId = TextureIdOr(material.m_metalRough, 0);
+	constants.OcclusionId = TextureIdOr(material.m_occlusion, 0);
+	memcpy(constants.BaseColorFactor, material.m_baseColorFactor, sizeof(constants.BaseColorFactor));
+	constants.MetallicFactor = material.m_metallicFactor;
+	constants.RoughnessFactor = material.m_roughnessFactor;
+	constants.NormalScale = material.m_normalScale;
+	constants.OcclusionStrength = material.m_occlusionStrength;
+	constants.AlphaCutoff = material.m_alphaCutoff;
+
+	ConstantBuffer* cb = m_constantBuffers[k_pbrMaterialConstantsSlot];
+	cb->AppendData(&constants, sizeof(PBRMaterialConstants), m_currentDrawIndex);
+	BindConstantBuffer(k_pbrMaterialConstantsSlot, cb);
+}
+
+void DX12Renderer::DrawPBRMeshInstanced(StaticMesh const* mesh, uint32_t startInstance, uint32_t instanceCount)
+{
+	if (!mesh || !mesh->IsPBR() || m_currentRenderMode != RenderMode::GI)
+		return;
+
+	Shader* prevShader = m_desiredShader;
+	RasterizerMode prevRasterizer = m_desiredRasterizerMode;
+	m_desiredShader = m_pbrGBufferShader;
+
+	for (SubMesh const& sm : mesh->m_subMeshes)
+	{
+		PBRMaterial const& material = mesh->m_pbrMaterials[sm.m_materialIndex];
+		m_desiredRasterizerMode = material.m_doubleSided ? RasterizerMode::SOLID_CULL_NONE : prevRasterizer;
+		SetPBRMaterialConstants(material);
+		DrawIndexedInstancedBatch(mesh->m_vertexBuffer, mesh->m_indexBuffer,
+			(int)sm.m_indexCount, startInstance, instanceCount, (int)sm.m_indexStart);
+	}
+
+	m_desiredShader = prevShader;
+	m_desiredRasterizerMode = prevRasterizer;
 }
 
 Shader* DX12Renderer::CreateShader(char const* shaderName, VertexType type)
@@ -2103,6 +2154,22 @@ void DX12Renderer::CreateGBufferPassResources()
 
 	GUARANTEE_OR_DIE(m_defaultGBufferShader->m_shaderIndex <= 65535, "Cannot create more than 65535 shaders!");
 	m_loadedShaders.push_back(m_defaultGBufferShader);
+
+	ShaderConfig pbrCfg;
+	pbrCfg.m_name = "PBRGBufferShader";
+	pbrCfg.m_vertexEntryPoint = "GBufferVS";
+	pbrCfg.m_pixelEntryPoint = "PBRGBufferPS";
+	m_pbrGBufferShader = new Shader(pbrCfg);
+
+	std::string pbrSource = std::string(m_gBufferShaderSource) + m_pbrGBufferPSSource;
+	ID3DBlob* pbrPS = nullptr;
+	CompileShaderToByteCode(&pbrPS, "PBRGBufferPS", pbrSource.c_str(), pbrCfg.m_pixelEntryPoint.c_str(), "ps_5_1");
+	vs->AddRef();
+	m_pbrGBufferShader->m_dx12VertexShader = vs;
+	m_pbrGBufferShader->m_dx12PixelShader = pbrPS;
+	m_pbrGBufferShader->m_inputLayoutForVertex = new D3D12_INPUT_LAYOUT_DESC(*m_defaultGBufferShader->m_inputLayoutForVertex);
+	m_pbrGBufferShader->m_shaderIndex = (int)m_loadedShaders.size();
+	m_loadedShaders.push_back(m_pbrGBufferShader);
 }
 
 void DX12Renderer::BeginGBufferPass()
@@ -3608,7 +3675,7 @@ void DX12Renderer::CreateGraphicsRootSignature()
 		// [31] = Instance offset root constant (b21, 1 DWORD, vertex shader only)
 		rootParameters[31].InitAsConstants(1, 21, 0, D3D12_SHADER_VISIBILITY_VERTEX);
         
-		D3D12_STATIC_SAMPLER_DESC samplers[3] = {};
+		D3D12_STATIC_SAMPLER_DESC samplers[4] = {};
 		// Sampler 0: Bilinear Sampler (s0) - 用于 GBuffer 材质采样
 		samplers[0].Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
 		samplers[0].AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;  // 改为 CLAMP，避免边界问题
@@ -3653,12 +3720,19 @@ void DX12Renderer::CreateGraphicsRootSignature()
 		samplers[2].ShaderRegister = 2;  // s2
 		samplers[2].RegisterSpace = 0;
 		samplers[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    
+
+		// Sampler 3: Linear wrap (s3) - glTF materials, whose UVs may tile
+		samplers[3] = samplers[1];
+		samplers[3].AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+		samplers[3].AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+		samplers[3].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+		samplers[3].ShaderRegister = 3;
+
 		CD3DX12_ROOT_SIGNATURE_DESC rsigDesc = {};
 		rsigDesc.Init(
 			_countof(rootParameters),
 			rootParameters,
-			3,  // 3 samplers
+			_countof(samplers),
 			samplers, 
 			rootSignatureFlags
 		);
@@ -4567,6 +4641,34 @@ void DX12Renderer::DrawObjectsForCardCapture(SurfaceCard* card)
 	m_constantBuffers[k_cardCaptureModelConstantsSlot]->AppendData(&modelConstants, sizeof(ModelConstants), m_currentCaptureIndex); 
 	BindConstantBuffer(k_cardCaptureModelConstantsSlot, m_constantBuffers[k_cardCaptureModelConstantsSlot]);
 	ConstantBuffer* cb = m_constantBuffers[k_cardCaptureMaterialConstantsSlot];
+
+	if (mesh->IsPBR())
+	{
+		// The card capture shader only reads MaterialConstants, so each submesh maps its PBR
+		// textures onto the legacy slots; every draw takes its own constant-buffer entry.
+		BindVertexBuffer(mesh->m_vertexBuffer);
+		BindIndexBuffer(mesh->m_indexBuffer);
+		for (size_t i = 0; i < mesh->m_subMeshes.size(); ++i)
+		{
+			if (i > 0)
+			{
+				if (m_currentCaptureIndex + 1 >= MAX_CARD_CAPTURE_DRAWS)
+					break;
+				++m_currentCaptureIndex;
+			}
+			SubMesh const& sm = mesh->m_subMeshes[i];
+			PBRMaterial const& material = mesh->m_pbrMaterials[sm.m_materialIndex];
+			MaterialConstants materialConstant = {};
+			materialConstant.DiffuseId = TextureIdOr(material.m_baseColor, 0);
+			materialConstant.NormalId = TextureIdOr(material.m_normal, 1);
+			materialConstant.SpecularId = TextureIdOr(material.m_metalRough, 2);
+			cb->AppendData(&materialConstant, sizeof(MaterialConstants), m_currentCaptureIndex);
+			BindConstantBuffer(k_cardCaptureMaterialConstantsSlot, cb);
+			m_commandList->DrawIndexedInstanced(sm.m_indexCount, 1, sm.m_indexStart, 0, 0);
+		}
+		return;
+	}
+
 	MaterialConstants materialConstant = {};
 	if (mesh->m_diffuseTexture)
 		materialConstant.DiffuseId = mesh->m_diffuseTexture->m_textureDescIndex;
@@ -6062,6 +6164,8 @@ size_t DX12Renderer::GetConstantBufferSize(int cbSlot)
 		return sizeof(GeneralLightConstants);
 	if (cbSlot == k_shadowConstantsSlot)
 		return sizeof(ShadowConstants);
+	if (cbSlot == k_pbrMaterialConstantsSlot)
+		return sizeof(PBRMaterialConstants);
 	return 64;
 }
 

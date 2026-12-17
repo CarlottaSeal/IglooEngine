@@ -946,6 +946,17 @@ void Renderer::DrawIndexedInstancedBatch(VertexBuffer* vbo, IndexBuffer* ibo,
 #endif
 }
 
+void Renderer::DrawPBRMeshInstanced(StaticMesh const* mesh, uint32_t startInstance, uint32_t instanceCount)
+{
+#ifdef ENGINE_DX12_RENDERER
+	m_dx12Renderer->DrawPBRMeshInstanced(mesh, startInstance, instanceCount);
+#else
+	UNUSED(mesh);
+	UNUSED(startInstance);
+	UNUSED(instanceCount);
+#endif
+}
+
 void Renderer::SetShadowConstants(const Mat44& lightViewProjectionMatrix)
 {
 	#ifdef ENGINE_DX11_RENDERER
