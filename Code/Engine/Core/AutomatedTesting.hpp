@@ -30,3 +30,10 @@ bool AutomatedTestingIsActive();
 
 // Call during app shutdown. Writes result files (benchmark JSON, etc.).
 void AutomatedTestingShutdown();
+
+// --view <n>: index of a fixed camera pose the game should lock to, or -1.
+int AutomatedTestingGetViewIndex();
+
+// Frames counted since startup. Lets the game drive animation from frame count
+// instead of wall-clock time, so screenshots are reproducible.
+int AutomatedTestingGetFrameCount();

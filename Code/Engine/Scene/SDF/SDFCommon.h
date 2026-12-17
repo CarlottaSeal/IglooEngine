@@ -12,6 +12,7 @@
 // };
 constexpr int MAX_INSTANCES = 256; //in scene
 constexpr uint32_t GLOBAL_SDF_RESOLUTION = 64;
+constexpr uint32_t VOXEL_VISIBILITY_STRIDE = 2;  // uints per voxel: instance index, 6x5-bit hit distances
 
 struct VoxelSceneConstants
 {

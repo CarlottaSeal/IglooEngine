@@ -12,6 +12,8 @@ struct TemporaryCaptureResources
 {
 	ID3D12Resource* m_tempTextures[SURFACE_CACHE_LAYER_CAPTURE_COUNT];      // 4个临时纹理
 	D3D12_CPU_DESCRIPTOR_HANDLE m_tempRtvs[SURFACE_CACHE_LAYER_CAPTURE_COUNT];  // 对应的 RTV 在dx12中管理->我不知道好不好
+	ID3D12Resource* m_tempDepth = nullptr;
+	D3D12_CPU_DESCRIPTOR_HANDLE m_tempDsv = {};
 	uint32_t maxResolution;               // 最大分辨率
 };
 

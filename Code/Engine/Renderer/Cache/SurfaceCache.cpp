@@ -38,6 +38,7 @@ void SurfaceCache::Shutdown()
     {
         DX_SAFE_RELEASE(m_tempCapture.m_tempTextures[j])
     }
+    DX_SAFE_RELEASE(m_tempCapture.m_tempDepth)
 }
 
 ID3D12Resource* SurfaceCache::GetAtlasTexture() const
@@ -163,6 +164,14 @@ void SurfaceCache::CreateTemporaryCaptureResources(ID3D12Device* device, uint32_
         };
         m_tempCapture.m_tempTextures[i]->SetName(names[i]);
     }
+
+    desc.Format = DXGI_FORMAT_D32_FLOAT;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    CD3DX12_CLEAR_VALUE depthClear(DXGI_FORMAT_D32_FLOAT, 1.0f, 0);
+    HRESULT hr = device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE, &depthClear, IID_PPV_ARGS(&m_tempCapture.m_tempDepth));
+    GUARANTEE_OR_DIE(SUCCEEDED(hr), "Failed to create temp capture depth!");
+    m_tempCapture.m_tempDepth->SetName(L"TempCaptureDepth");
 }
 
 void SurfaceCache::ReleaseTemporaryCaptureResources()
@@ -171,4 +180,5 @@ void SurfaceCache::ReleaseTemporaryCaptureResources()
     {
         DX_SAFE_RELEASE(m_tempCapture.m_tempTextures[i]);
     }
+    DX_SAFE_RELEASE(m_tempCapture.m_tempDepth);
 }

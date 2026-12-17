@@ -17,6 +17,7 @@
 #include "Engine/Renderer/RenderCommon.h"
 #include "Engine/Renderer/GI/DefaultGBufferShader.h"
 #include "Engine/Core/DebugRenderSystem.hpp"
+#include "Engine/Core/AutomatedTesting.hpp"
 #include "Engine/Core/Image.hpp"
 #include "Engine/Core/FileUtils.hpp"
 #include "Engine/Scene/Scene.h"
@@ -256,7 +257,7 @@ void DX12Renderer::Startup()
 
 	// create a depth stencil descriptor heap so we can get a pointer to the depth stencil buffer
 	D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc = {};
-	dsvHeapDesc.NumDescriptors = 1 + SHADOW_MAP_DSV_COUNT + POINT_SHADOW_DSV_COUNT;
+	dsvHeapDesc.NumDescriptors = CARD_CAPTURE_DSV_INDEX + 1;
 	dsvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
 	dsvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
 	hr = m_device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&m_dsvDescHeap));
@@ -417,6 +418,7 @@ void DX12Renderer::Startup()
 	}
 
 	ImGuiStartUp();
+	m_gpuProfiler.Startup(m_device, m_commandQueue);
 }
 
 void DX12Renderer::BeginFrame()
@@ -424,6 +426,8 @@ void DX12Renderer::BeginFrame()
 	//WaitForPreviousFrame();
 	UINT frameIndex = m_swapChain->GetCurrentBackBufferIndex();
 	m_frameIndex = (int)frameIndex;
+	m_gpuProfiler.BeginFrame();
+	m_gpuProfiler.Begin(m_commandList, "Frame");
 	m_frameVertexBuffers[m_frameIndex]->ResetRing();
 	m_frameVertexBuffersForTBN[m_frameIndex]->ResetRing();
 	m_frameIndexBuffers[m_frameIndex]->ResetRing();
@@ -496,6 +500,9 @@ void DX12Renderer::EndFrame()
 	}
 #endif
 
+	m_gpuProfiler.End(m_commandList);
+	m_gpuProfiler.Resolve(m_commandList);
+
 	HRESULT hr = m_commandList->Close();
 	if (!SUCCEEDED(hr))
 	{
@@ -553,6 +560,7 @@ void DX12Renderer::EndFrame()
 		GUARANTEE_OR_DIE(SUCCEEDED(hr), "Failed to set completion event");
 		WaitForSingleObject(m_fenceEvent, INFINITE);
 	}
+	m_gpuProfiler.Collect();
 
 	for (auto& res : m_previousFrameTempResources)
 	{
@@ -678,6 +686,7 @@ void DX12Renderer::ShutDown()
 		WaitForPreviousFrame();
 	}
 	ImGuiShutDown();
+	m_gpuProfiler.Shutdown();
 
 	if (m_surfaceRadiosity)
 	{
@@ -1851,13 +1860,12 @@ void DX12Renderer::SetGraphicsStatesIfChanged()
 		psoDesc.NumRenderTargets = 1;
 		psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
 	}
-	if (m_currentRenderMode == RenderMode::GI) //4个RTV+1个DSV（m_depth）
+	if (m_currentRenderMode == RenderMode::GI)
 	{
-		psoDesc.NumRenderTargets = 4;
+		psoDesc.NumRenderTargets = GBUFFER_RT_COUNT;
 		psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;  
 		psoDesc.RTVFormats[1] = DXGI_FORMAT_R10G10B10A2_UNORM;
 		psoDesc.RTVFormats[2] = DXGI_FORMAT_R8G8B8A8_UNORM;
-		psoDesc.RTVFormats[3] = DXGI_FORMAT_R16G16B16A16_FLOAT;
 	}
 	HRESULT hr = m_device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pipelineState));
 	if (FAILED(hr))
@@ -1984,8 +1992,10 @@ void DX12Renderer::CreateGBufferPassResources()
 	GUARANTEE_OR_DIE(SUCCEEDED(hr), "Failed to create GBuffer material!");
 	m_gBuffer.m_material->SetName(L"GBufferMaterial");
     
-	// Motion Vectors -> 改为WorldPos
+	// Slot 3: no longer written (world pos is rebuilt from depth); 1x1 keeps descriptor slots stable
 	desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	desc.Width = 1;
+	desc.Height = 1;
 	hr = m_device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE,
 		&desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &motionClearValue,
 		IID_PPV_ARGS(&m_gBuffer.m_worldPos));
@@ -2097,6 +2107,9 @@ void DX12Renderer::CreateGBufferPassResources()
 
 void DX12Renderer::BeginGBufferPass()
 {
+	if (!m_gBufferPassActive)
+		m_gpuProfiler.Begin(m_commandList, "GBuffer");
+
 	if (m_currentActivePass != ActivePass::GBUFFER)
 	{
 		CD3DX12_RESOURCE_BARRIER barriers[GBUFFER_COUNT];
@@ -2122,14 +2135,14 @@ void DX12Renderer::BeginGBufferPass()
 
 void DX12Renderer::ClearGBufferPassRTV()
 {
-	D3D12_CPU_DESCRIPTOR_HANDLE rtvHandles[GBUFFER_COUNT];
+	D3D12_CPU_DESCRIPTOR_HANDLE rtvHandles[GBUFFER_RT_COUNT];
 	{
 		CD3DX12_CPU_DESCRIPTOR_HANDLE it(
 			m_rtvDescHeap->GetCPUDescriptorHandleForHeapStart(),
 			FRAME_BUFFER_COUNT,
 			m_rtvDescriptorSize
 		);
-		for (int i = 0; i < GBUFFER_COUNT; ++i)
+		for (int i = 0; i < GBUFFER_RT_COUNT; ++i)
 		{
 			rtvHandles[i] = it;
 			it.Offset(1, m_rtvDescriptorSize);
@@ -2137,9 +2150,9 @@ void DX12Renderer::ClearGBufferPassRTV()
 	}
 	CD3DX12_CPU_DESCRIPTOR_HANDLE dsvHandle(m_dsvDescHeap->GetCPUDescriptorHandleForHeapStart());
 
-	m_commandList->OMSetRenderTargets(GBUFFER_COUNT, rtvHandles, FALSE, &dsvHandle);
+	m_commandList->OMSetRenderTargets(GBUFFER_RT_COUNT, rtvHandles, FALSE, &dsvHandle);
 
-	for (int i = 0; i < GBUFFER_COUNT; ++i)
+	for (int i = 0; i < GBUFFER_RT_COUNT; ++i)
 	{
 		m_commandList->ClearRenderTargetView(rtvHandles[i], m_gBuffer.m_gBufferClearValues[i].Color, 0, nullptr);
 	}
@@ -2152,16 +2165,33 @@ void DX12Renderer::ClearGBufferPassRTV()
 
 void DX12Renderer::EndGBufferPass()
 {
-	BeginCardCapturePass();
-	EndCardCapturePass();
+	m_gpuProfiler.End(m_commandList);
 
-	RenderingGlobalSDFPass();
-	
-	RenderingSurfaceCacheRadiosityPass();
-	RenderingCombineSurfaceCachePass();
-	RenderingScreenProbeGatherPass();
-
-	RenderingCompositePass();
+	{
+		GpuScope scope(&m_gpuProfiler, m_commandList, "CardCapture+DirectLight");
+		BeginCardCapturePass();
+		EndCardCapturePass();
+	}
+	{
+		GpuScope scope(&m_gpuProfiler, m_commandList, "GlobalSDF+VoxelInject");
+		RenderingGlobalSDFPass();
+	}
+	{
+		GpuScope scope(&m_gpuProfiler, m_commandList, "SurfaceRadiosity");
+		RenderingSurfaceCacheRadiosityPass();
+	}
+	{
+		GpuScope scope(&m_gpuProfiler, m_commandList, "CombineSurfaceCache");
+		RenderingCombineSurfaceCachePass();
+	}
+	{
+		GpuScope scope(&m_gpuProfiler, m_commandList, "ScreenProbe");
+		RenderingScreenProbeGatherPass();
+	}
+	{
+		GpuScope scope(&m_gpuProfiler, m_commandList, "Composite");
+		RenderingCompositePass();
+	}
 	
 	CD3DX12_RESOURCE_BARRIER postCompositeBarriers[] = {
 		// 1. ScreenIndirectLighting（Composite使用的）
@@ -2995,7 +3025,7 @@ void DX12Renderer::CreateGlobalSDFPassResources()
 	// CreateVoxelVisibilityBuffer: 6 方向 × 每个 Voxel
 	uint32_t totalVoxels = GLOBAL_SDF_RESOLUTION * GLOBAL_SDF_RESOLUTION * GLOBAL_SDF_RESOLUTION;
 	//uint32_t bufferSize = sizeof(VoxelVisibilityGPU) * totalVoxels * 3;
-	uint32_t bufferSize = sizeof(uint32_t) * totalVoxels * 3; //Typed buffer
+	uint32_t bufferSize = sizeof(uint32_t) * totalVoxels * VOXEL_VISIBILITY_STRIDE;
 	//D3D12_HEAP_PROPERTIES heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
 	D3D12_RESOURCE_DESC bufferDesc = CD3DX12_RESOURCE_DESC::Buffer(
 		bufferSize,
@@ -3091,7 +3121,7 @@ void DX12Renderer::CreateGlobalSDFPassResources()
 	visibilityUavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
 	visibilityUavDesc.Buffer.FirstElement = 0;
 	visibilityUavDesc.Buffer.NumElements = 
-		GLOBAL_SDF_RESOLUTION * GLOBAL_SDF_RESOLUTION * GLOBAL_SDF_RESOLUTION * 3;
+		GLOBAL_SDF_RESOLUTION * GLOBAL_SDF_RESOLUTION * GLOBAL_SDF_RESOLUTION * VOXEL_VISIBILITY_STRIDE;
 	//visibilityUavDesc.Buffer.StructureByteStride = sizeof(VoxelVisibilityGPU);
 	visibilityUavDesc.Buffer.StructureByteStride = 0;  // ← Typed buffer无stride
 	visibilityUavDesc.Buffer.CounterOffsetInBytes = 0;
@@ -3135,7 +3165,7 @@ void DX12Renderer::CreateGlobalSDFPassResources()
     visibilitySrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     visibilitySrvDesc.Buffer.FirstElement = 0;
     visibilitySrvDesc.Buffer.NumElements =
-        GLOBAL_SDF_RESOLUTION * GLOBAL_SDF_RESOLUTION * GLOBAL_SDF_RESOLUTION * 3;
+        GLOBAL_SDF_RESOLUTION * GLOBAL_SDF_RESOLUTION * GLOBAL_SDF_RESOLUTION * VOXEL_VISIBILITY_STRIDE;
     visibilitySrvDesc.Buffer.StructureByteStride = 0;
     m_device->CreateShaderResourceView(
         m_voxelVisibilityBuffer,
@@ -4123,8 +4153,11 @@ void DX12Renderer::BeginCardCapturePass()
 	}
 
 	// Render point light cube shadow maps (renders if dirty, otherwise skips)
-	m_pointLightShadowPass->Execute(m_commandList, m_constantBuffers[k_shadowConstantsSlot],
-		this, m_giSystem->m_scene);
+	{
+		GpuScope scope(&m_gpuProfiler, m_commandList, "PointShadow");
+		m_pointLightShadowPass->Execute(m_commandList, m_constantBuffers[k_shadowConstantsSlot],
+			this, m_giSystem->m_scene);
+	}
 
 	// Upload combined shadow constants (directional + point shadow sampling data)
 	// This must happen after both shadow passes but before any pass that reads b5
@@ -4144,6 +4177,7 @@ void DX12Renderer::BeginCardCapturePass()
 	// Check dirty flag for sun direction change - must be before dirtyCards check
 	if (m_giSystem->m_scene->m_sunDirectionDirty)
 	{
+		GpuScope scope(&m_gpuProfiler, m_commandList, "SunShadow+DirectLight");
 		m_radiosityLightingDirty = true;
 		m_giSystem->m_scene->m_sunDirectionDirty = false;
 		DebuggerPrintf("[Sun] Direction changed, updating ShadowMap and DirectLight\n");
@@ -4174,6 +4208,7 @@ void DX12Renderer::BeginCardCapturePass()
 	// (shadow maps already handled above, every frame)
 	if (m_giSystem->m_scene->m_pointLightDirty)
 	{
+		GpuScope scope(&m_gpuProfiler, m_commandList, "PointLight DirectLight");
 		m_radiosityLightingDirty = true;
 		m_giSystem->m_scene->m_pointLightDirty = false;
 
@@ -4448,14 +4483,9 @@ void DX12Renderer::CaptureSingleCard(MeshObject* object, SurfaceCard* card, Card
 	scissorRect.bottom = (LONG)height;
 	m_commandList->RSSetScissorRects(1, &scissorRect);
 
-	// m_commandList->OMSetRenderTargets(
-	// 	SURFACE_CACHE_LAYER_COUNT,
-	// 	rtvHandles,
-	// 	FALSE,
-	// 	nullptr  // 可选：如果需要 depth，传入 DSV handle
-	// );
 	m_commandList->OMSetRenderTargets(SURFACE_CACHE_LAYER_CAPTURE_COUNT,
-		m_surfaceCache.m_tempCapture.m_tempRtvs, FALSE, nullptr);
+		m_surfaceCache.m_tempCapture.m_tempRtvs, FALSE, &m_surfaceCache.m_tempCapture.m_tempDsv);
+	m_commandList->ClearDepthStencilView(m_surfaceCache.m_tempCapture.m_tempDsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 	float clearColor[4] = { 0, 0, 0, 0 };
 	for (int i = 0; i < SURFACE_CACHE_LAYER_CAPTURE_COUNT; i++)
 	{
@@ -4651,9 +4681,8 @@ void DX12Renderer::CreateCardCapturePSO(const IntVec2& resolution)
     psoDesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
 	psoDesc.BlendState.IndependentBlendEnable = false;
 
-    psoDesc.DepthStencilState.DepthEnable = FALSE;
-    psoDesc.DepthStencilState.StencilEnable = FALSE;
-	psoDesc.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    psoDesc.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+	psoDesc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
 
     psoDesc.SampleMask = UINT_MAX;
     psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
@@ -4740,6 +4769,11 @@ void DX12Renderer::CreateCardCapturePassResources()
 		                                 &rtvDesc, rtvHandle);
 		m_surfaceCache.m_tempCapture.m_tempRtvs[layer] = rtvHandle;
 	}
+
+	CD3DX12_CPU_DESCRIPTOR_HANDLE dsvHandle(m_dsvDescHeap->GetCPUDescriptorHandleForHeapStart(), CARD_CAPTURE_DSV_INDEX,
+		m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV));
+	m_device->CreateDepthStencilView(m_surfaceCache.m_tempCapture.m_tempDepth, nullptr, dsvHandle);
+	m_surfaceCache.m_tempCapture.m_tempDsv = dsvHandle;
 
 	CreateCardCapturePipelineStates();
 }
@@ -5202,7 +5236,7 @@ void DX12Renderer::RenderingSurfaceCacheRadiosityPass()
     constants.NormalWeightScale = 4.0f;
     constants.FilterRadius = 1;
     constants.IndirectIntensity = 1.0f;
-    constants.FrameIndex = m_frameIndex;
+    constants.FrameIndex = m_radiosityUpdateCount++;   // drives the 4-step probe jitter
     constants.ActiveCardCount = m_giSystem->m_scene->m_nextCardID;
     
     ConstantBuffer* radiosityCB = m_constantBuffers[k_surfaceRadiosityConstantsSlot];
@@ -5447,6 +5481,7 @@ void DX12Renderer::ShutdownDirectLightUpdatePass()
 void DX12Renderer::CreateScreenProbeGatherResources()
 {
 	m_screenProbeFinalGather = new ScreenProbeFinalGather();
+	m_screenProbeFinalGather->SetProfiler(&m_gpuProfiler);
 	m_screenProbeFinalGather->Initialize(
 		m_device,
 		m_cbvSrvDescHeap,
@@ -5467,7 +5502,7 @@ void DX12Renderer::RenderingScreenProbeGatherPass()
     constants.ProbeGridHeight = (screenDims.y + SCREEN_PROBE_SPACING - 1) / SCREEN_PROBE_SPACING;
     // Probe 配置
     constants.ProbeSpacing = SCREEN_PROBE_SPACING;           // 8
-    constants.RaysPerProbe = SCREEN_PROBE_RAYS;              // 128
+    constants.RaysPerProbe = SCREEN_PROBE_RAYS;              // 64
     constants.RaysTexWidth = constants.ProbeGridWidth * OCTAHEDRON_WIDTH;   // 8 wide per probe
     constants.RaysTexHeight = constants.ProbeGridHeight * OCTAHEDRON_HEIGHT; // 16 tall per probe
     // 追踪参数
@@ -5475,7 +5510,6 @@ void DX12Renderer::RenderingScreenProbeGatherPass()
     constants.TraceMaxSteps = 64;
     constants.TraceHitThreshold = 0.02f;
     constants.RayBias = 0.5f;
-    constants.MeshSDFTraceDistance = MESH_SDF_TRACE_DISTANCE;   // 100.0
     constants.VoxelTraceDistance = VOXEL_TRACE_DISTANCE;        // 500.0
     constants.TemporalBlendFactor = 0.1f;  // 更强的历史累积
     constants.SkyIntensity = 0.3f;
@@ -5485,7 +5519,7 @@ void DX12Renderer::RenderingScreenProbeGatherPass()
     constants.OctahedronBorder = OCTAHEDRON_BORDER;             // 1
     constants.BorderedOctSize = BORDERED_OCTAHEDRON_SIZE;       // 10
     constants.OctahedronWidth = OCTAHEDRON_WIDTH;               // 8
-    constants.OctahedronHeight = OCTAHEDRON_HEIGHT;             // 16
+    constants.OctahedronHeight = OCTAHEDRON_HEIGHT;             // 8
     constants.MeshInstanceCount = (uint32_t)m_giSystem->m_scene->m_meshInfos.size();
     constants.Padding6 = 0;
 
@@ -5497,7 +5531,7 @@ void DX12Renderer::RenderingScreenProbeGatherPass()
     
     Vec3 invExtent = Vec3(1.0f / sceneRadius, 1.0f / sceneRadius, 1.0f / sceneRadius);
     constants.GlobalSDFInvExtent = invExtent;
-    constants.GlobalSDFResolution = 128;
+    constants.GlobalSDFResolution = GLOBAL_SDF_RESOLUTION;
     
     // if (m_voxelScene.IsValid())
     // {
@@ -5507,6 +5541,8 @@ void DX12Renderer::RenderingScreenProbeGatherPass()
 	constants.VoxelGridMax = sceneBounds.m_maxs;
 	constants.VoxelSize = maxDim / (float)GLOBAL_SDF_RESOLUTION;
 	constants.VoxelResolution = GLOBAL_SDF_RESOLUTION;
+	// Mesh SDFs cover the near field only; VoxelSDFTrace continues misses from here.
+	constants.MeshSDFTraceDistance = 8.0f * constants.VoxelSize;
 
 	constants.DepthThreshold = 0.1f;
 	constants.PlaneDepthWeight = 10.0f;
@@ -5950,11 +5986,36 @@ void DX12Renderer::ImGuiBeginFrame()
 	ImGui::NewFrame();
 	// GI Visualization 的控制已移至游戏代码，通过公共接口调用
 }
+void DX12Renderer::RenderGpuTimingsImGui()
+{
+	if (AutomatedTestingIsActive())
+		return;
+
+	ImGui::Begin("GPU Timings", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+	if (ImGui::BeginTable("gpu_zones", 3, ImGuiTableFlags_RowBg))
+	{
+		ImGui::TableSetupColumn("Pass");
+		ImGui::TableSetupColumn("ms");
+		ImGui::TableSetupColumn("avg ms");
+		ImGui::TableHeadersRow();
+		for (GpuProfiler::Zone const& zone : m_gpuProfiler.GetZones())
+		{
+			ImGui::TableNextRow();
+			ImGui::TableNextColumn(); ImGui::TextUnformatted(zone.m_name.c_str());
+			ImGui::TableNextColumn(); ImGui::Text("%.3f", zone.m_seenThisFrame ? zone.m_lastMs : 0.0);
+			ImGui::TableNextColumn(); ImGui::Text("%.3f", zone.m_avgMs);
+		}
+		ImGui::EndTable();
+	}
+	ImGui::End();
+}
+
 void DX12Renderer::ImGuiEndFrame()
 {
 	ID3D12DescriptorHeap* heaps[] = { m_imguiSrvDescHeap };
 	m_commandList->SetDescriptorHeaps(_countof(heaps), heaps);
 
+	RenderGpuTimingsImGui();
 	ImGui::Render();
 	ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), m_commandList);
 }

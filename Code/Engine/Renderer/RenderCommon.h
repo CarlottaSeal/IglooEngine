@@ -249,7 +249,8 @@ static constexpr int POINT_SHADOW_TOTAL_FACES = MAX_SHADOW_CASTING_POINT_LIGHTS 
 static const int FRAME_BUFFER_COUNT = 3;  // Swap Chain 三重缓冲
 static const int MAX_TEXTURE_COUNT = 200;
 static const unsigned int NUM_CONSTANT_BUFFERS = 14;
-static constexpr int GBUFFER_COUNT = 4;
+static constexpr int GBUFFER_COUNT = 4;     // descriptor slots; slot 3 (old WorldPos) is a 1x1 placeholder
+static constexpr int GBUFFER_RT_COUNT = 3;  // render targets actually written; world pos comes from depth
 static constexpr int DEPTH_SRV_COUNT = 1;
 static constexpr int SURFACE_CACHE_DESCRIPTOR_COUNT = 4;
 
@@ -260,6 +261,7 @@ static constexpr int DESCRIPTORS_PER_SURFACE_BUFFER = 4;    // Atlas SRV, Meta S
 
 static constexpr int SHADOW_MAP_DSV_COUNT = 1;
 static constexpr int POINT_SHADOW_DSV_COUNT = POINT_SHADOW_TOTAL_FACES; // 24
+static constexpr int CARD_CAPTURE_DSV_INDEX = 1 + SHADOW_MAP_DSV_COUNT + POINT_SHADOW_DSV_COUNT;
 static constexpr int CARD_CAPTURE_RTV_COUNT = SURFACE_CACHE_LAYER_COUNT;
 // SDF
 static const int MAX_SDF_TEXTURE_COUNT = 128;
@@ -589,7 +591,7 @@ struct ScreenProbeConstants
     uint32_t BorderedOctSize;       // 10
 
     uint32_t OctahedronWidth;       // 8
-    uint32_t OctahedronHeight;      // 16 (8x16 = 128 rays)
+    uint32_t OctahedronHeight;      // 8 (8x8 = 64 rays)
     uint32_t MeshInstanceCount;
     uint32_t Padding6;
 

@@ -6,6 +6,7 @@
 #include <d3d12.h>
 
 struct GBufferData;
+class GpuProfiler;
 static constexpr uint32_t SCREEN_PROBE_SPACING = 16;        // 每 16×16 屏幕像素一个 Probe (matches Lumen default)
 static constexpr uint32_t SCREEN_PROBE_RAYS = 64;           // 每 Probe 64 条光线
 static constexpr float MESH_SDF_TRACE_DISTANCE = 100.0f;    // Mesh SDF 追踪距离
@@ -34,6 +35,7 @@ public:
     ID3D12Resource* GetIndirectLightingTexture() const { return m_screenIndirectLighting; }
     ID3D12Resource* GetFilteredIndirectLightingTexture() const { return m_prevScreenRadiance; }  // 时间滤波后的结果
     bool IsInitialized() const { return m_initialized; }
+    void SetProfiler(GpuProfiler* profiler) { m_profiler = profiler; }
 
     D3D12_CPU_DESCRIPTOR_HANDLE GetCPUHandle(int index) const
     {
@@ -83,7 +85,6 @@ private:
     
     void Pass01_ProbePlacement(const ScreenProbeConstants& c);
     void Pass02_BRDFPDFGeneration(const ScreenProbeConstants& c);
-    void Pass03_LightingPDFGeneration(const ScreenProbeConstants& c);
     void Pass04_GenerateSampleDirections(const ScreenProbeConstants& c);
     void Pass05_MeshSDFTrace(const ScreenProbeConstants& c);
     void Pass06_VoxelSDFTrace(const ScreenProbeConstants& c);
@@ -107,6 +108,7 @@ private:
 
     // 执行时的临时引用（只在 Execute 期间有效）
     ID3D12GraphicsCommandList* m_commandList = nullptr;
+    GpuProfiler* m_profiler = nullptr;
     ConstantBuffer* m_constantBuffer = nullptr;
     GBufferData* m_gBuffer = nullptr;  // 用于深度缓冲区复制
      
@@ -136,7 +138,6 @@ private:
     
     ID3D12PipelineState* m_pso_ProbePlacement = nullptr;
     ID3D12PipelineState* m_pso_BRDFPDFGeneration = nullptr;
-    ID3D12PipelineState* m_pso_LightingPDFGeneration = nullptr;
     ID3D12PipelineState* m_pso_GenerateSampleDirections = nullptr;
     ID3D12PipelineState* m_pso_MeshSDFTrace = nullptr;
     ID3D12PipelineState* m_pso_VoxelSDFTrace = nullptr;

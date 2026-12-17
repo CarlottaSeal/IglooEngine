@@ -434,6 +434,7 @@
     <ClCompile Include="Renderer\ConstantBuffer.cpp" />
     <ClCompile Include="Renderer\DX11Renderer.cpp" />
     <ClCompile Include="Renderer\DX12Renderer.cpp" />
+    <ClCompile Include="Renderer\GpuProfiler.cpp" />
     <ClCompile Include="Renderer\DXR\DXRAcceleration.cpp" />
     <ClCompile Include="Renderer\GIVisualization.cpp" />
     <ClCompile Include="Renderer\GI\GBufferData.cpp" />
@@ -584,6 +585,7 @@
     <ClInclude Include="Renderer\DefaultShader.hpp" />
     <ClInclude Include="Renderer\DX11Renderer.hpp" />
     <ClInclude Include="Renderer\DX12Renderer.hpp" />
+    <ClInclude Include="Renderer\GpuProfiler.hpp" />
     <ClInclude Include="Renderer\DXR\DXRAcceleration.h" />
     <ClInclude Include="Renderer\GIVisualization.h" />
     <ClInclude Include="Renderer\GI\DefaultGBufferShader.h" />

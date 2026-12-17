@@ -44,6 +44,10 @@ namespace
 	int    s_screenshotFrame  = -1;      // -1 = use warmup + 10 as default
 	std::string s_screenshotDir = "Screenshots";
 	bool   s_screenshotTaken  = false;
+	bool   s_sceneDump        = true;
+
+	int    s_viewIndex        = -1;
+	int    s_vizMode          = -1;      // GIVisualizationMode, -1 = normal output
 }
 
 //--------------------------------------------------------------
@@ -108,12 +112,25 @@ void AutomatedTestingStartup(const char* commandLine)
 		s_warmupFrames = ParseIntAfterArg(commandLine, "--warmup", 60);
 	}
 
+	if (FindArg(commandLine, "--view"))
+	{
+		s_isActive = true;
+		s_viewIndex = atoi(FindArg(commandLine, "--view") + strlen("--view"));
+	}
+
+	if (FindArg(commandLine, "--viz"))
+	{
+		s_isActive = true;
+		s_vizMode = atoi(FindArg(commandLine, "--viz") + strlen("--viz"));
+	}
+
 	if (FindArg(commandLine, "--screenshot"))
 	{
 		s_screenshotMode = true;
 		s_isActive = true;
 		s_screenshotDir = ParseStringAfterArg(commandLine, "--screenshot", "Screenshots");
 		s_screenshotFrame = ParseIntAfterArg(commandLine, "--screenshot-frame", -1);
+		s_sceneDump = !FindArg(commandLine, "--no-scene-dump");
 	}
 
 	if (s_isActive)
@@ -134,12 +151,24 @@ void AutomatedTestingEndFrame()
 
 	s_frameCount++;
 
+#ifdef ENGINE_DX12_RENDERER
+	if (s_vizMode >= 0)
+	{
+		DX12Renderer* sub = g_theRenderer->GetSubRenderer();
+		sub->SetGIVisualizationEnabled(true);
+		sub->GetGIVisualizationParams().Mode = (GIVisualizationMode)s_vizMode;
+	}
+#endif
+
 	// Benchmark: record FPS
 	if (s_benchmarkMode)
 	{
 		float fps = (float)Clock::GetSystemClock().GetFrameRate();
 		if (s_frameCount > s_warmupFrames)
 			s_fpsLog.push_back(fps);
+#ifdef ENGINE_DX12_RENDERER
+		g_theRenderer->GetSubRenderer()->GetGpuProfiler()->SetRecording(s_frameCount >= s_warmupFrames);
+#endif
 
 		if (s_frameCount >= s_benchmarkMaxFrames + s_warmupFrames)
 			s_shouldQuit = true;
@@ -160,7 +189,7 @@ void AutomatedTestingEndFrame()
 			sub->CaptureScreenshot(filePath);
 
 			// Also dump scene JSON alongside for LuminaGI-CudaRef validation
-			if (g_theScene && g_theWindow)
+			if (s_sceneDump && g_theScene && g_theWindow)
 			{
 				std::string jsonPath = s_screenshotDir + "/screenshot.json";
 				IntVec2 dim = g_theWindow->GetClientDimensions();
@@ -185,6 +214,16 @@ bool AutomatedTestingShouldQuit()
 bool AutomatedTestingIsActive()
 {
 	return s_isActive;
+}
+
+int AutomatedTestingGetViewIndex()
+{
+	return s_viewIndex;
+}
+
+int AutomatedTestingGetFrameCount()
+{
+	return s_frameCount;
 }
 
 void AutomatedTestingShutdown()
@@ -231,6 +270,18 @@ void AutomatedTestingShutdown()
 	out << "  \"p1_fps\": " << p1 << ",\n";
 	out << "  \"p5_fps\": " << p5 << ",\n";
 	out << "  \"median_fps\": " << p50 << ",\n";
+#ifdef ENGINE_DX12_RENDERER
+	out << "  \"gpu_ms\": {";
+	bool first = true;
+	for (GpuProfiler::Zone const& zone : g_theRenderer->GetSubRenderer()->GetGpuProfiler()->GetZones())
+	{
+		if (zone.m_samples == 0)
+			continue;
+		out << (first ? "\n" : ",\n") << "    \"" << zone.m_name << "\": " << zone.m_sumMs / zone.m_samples;
+		first = false;
+	}
+	out << "\n  },\n";
+#endif
 	out << "  \"per_frame_fps\": [";
 	for (size_t i = 0; i < s_fpsLog.size(); i++)
 	{

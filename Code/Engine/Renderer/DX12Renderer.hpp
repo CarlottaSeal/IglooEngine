@@ -24,6 +24,7 @@ using Microsoft::WRL::ComPtr;
 #include "Engine/Renderer/Camera.hpp"
 #include "Engine/Renderer/Renderer.hpp"
 #include "Engine/Renderer/RenderCommon.h"
+#include "Engine/Renderer/GpuProfiler.hpp"
 
 #ifdef ENGINE_DX12_RENDERER
 
@@ -188,8 +189,10 @@ public:
 	// Accessors for shadow pass instanced batching
 	uint32_t GetInstanceDataCount() const { return m_instanceDataCount; }
 	D3D12_GPU_VIRTUAL_ADDRESS GetInstanceBufferGPUAddress() const;
+	GpuProfiler* GetGpuProfiler() { return &m_gpuProfiler; }
 
 private:
+	void RenderGpuTimingsImGui();
 	void WaitForPreviousFrame(); //wait until gpu is finished with command list
 	void WaitForComputeQueue();
 	void StartupComputeQueue();
@@ -473,6 +476,7 @@ protected:
 	int m_radiositySettleFrames = 0;
 	bool m_radiosityConverged = false;
 	bool m_radiosityLightingDirty = false;
+	uint32_t m_radiosityUpdateCount = 0;
 	bool m_combinedDirty = false;  // set when DirectLight or Indirect (radiosity) wrote to atlas; cleared after Combine pass runs
 
 	// DirectLight Update Pass
@@ -481,6 +485,7 @@ protected:
 	ID3D12Resource* m_cardIndexLookupTexture = nullptr;       // (atlasSize/tileSize)^2 R32_UINT, tile→cardIndex
 	ID3D12Resource* m_cardIndexLookupUploadBuffer = nullptr;  // 16 KB staging buffer
 	ScreenProbeFinalGather* m_screenProbeFinalGather = nullptr;
+	GpuProfiler m_gpuProfiler;
 	ScreenProbeConstants m_screenProbeConstants;
 	
 	GIVisualization* m_giVisualization = nullptr;

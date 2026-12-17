@@ -13,12 +13,11 @@
 // Resource dependencies:
 // Pass1 (ProbePlacement):           writes ProbeBuffer
 // Pass2 (BRDFPDFGeneration):        reads ProbeBuffer, writes BRDFPDF
-// Pass3 (LightingPDFGeneration):    reads ProbeBuffer, PrevRadiance, writes LightingPDF
-// Pass4 (GenerateSampleDirections): reads ProbeBuffer, BRDFPDF, LightingPDF, writes SampleDirections
+// Pass4 (GenerateSampleDirections): reads ProbeBuffer, BRDFPDF, writes SampleDirections
 // Pass5 (MeshSDFTrace):             reads ProbeBuffer, SampleDirections, writes MeshTraceResults
 // Pass6 (VoxelSDFTrace):            reads ProbeBuffer, SampleDirections, writes VoxelTraceResults
 // Pass7 (RadianceComposite):        reads ProbeBuffer, SampleDirections, VoxelTraceResults, writes ProbeRadiance
-// Pass8 (TemporalAccumulation):     reads ProbeRadiance, ProbeRadianceHistory, writes ProbeRadianceHistory (DISABLED)
+// Pass8 (TemporalAccumulation):     reads ProbeRadiance, ProbeRadianceHistory, writes ProbeRadianceHistory
 // Pass9 (SpatialFilter):            reads ProbeRadiance, writes ProbeRadianceFiltered
 // Pass10 (FinalGather):             reads ProbeRadianceFiltered, ProbeBuffer, GBuffer, writes ScreenIndirectLighting
 
@@ -77,7 +76,6 @@ void ScreenProbeFinalGather::Shutdown()
 
     DX_SAFE_RELEASE(m_pso_ProbePlacement);
     DX_SAFE_RELEASE(m_pso_BRDFPDFGeneration);
-    DX_SAFE_RELEASE(m_pso_LightingPDFGeneration);
     DX_SAFE_RELEASE(m_pso_GenerateSampleDirections);
     DX_SAFE_RELEASE(m_pso_MeshSDFTrace);
     DX_SAFE_RELEASE(m_pso_VoxelSDFTrace);
@@ -123,7 +121,7 @@ void ScreenProbeFinalGather::CreateResources()
     CreateBuffer(&m_voxelTraceResultBuffer,probeCount * numTraces,
         sizeof(TraceResult),  // TraceResult struct
         SCREEN_PROBE_VOXEL_TRACE_SRV,SCREEN_PROBE_VOXEL_TRACE_UAV,L"ScreenProbe_VoxelTraceResult");
-    // 7. Probe Radiance Texture (Slot 253 SRV, 254 UAV) - 8x16 per probe for 128 rays
+    // 7. Probe Radiance Texture (Slot 253 SRV, 254 UAV) - 8x8 per probe for 64 rays
     CreateTexture2D(&m_probeRadiance,m_probeGridWidth * OCTAHEDRON_WIDTH,m_probeGridHeight * OCTAHEDRON_HEIGHT,DXGI_FORMAT_R16G16B16A16_FLOAT,
         SCREEN_PROBE_RADIANCE_SRV,SCREEN_PROBE_RADIANCE_UAV,L"ScreenProbe_ProbeRadiance");
     // 8. Probe Radiance History (Slot 255 SRV, 256 UAV)
@@ -574,18 +572,17 @@ void ScreenProbeFinalGather::Execute(
     // Root Parameter 3: Bindless SDF Textures (space1)
     m_commandList->SetComputeRootDescriptorTable(3, sdfTexturesHandle);
     
-    Pass01_ProbePlacement(constants);
-    Pass02_BRDFPDFGeneration(constants);
-    Pass03_LightingPDFGeneration(constants);
-    Pass04_GenerateSampleDirections(constants);
-    Pass05_MeshSDFTrace(constants);
-    Pass06_VoxelSDFTrace(constants);
-    Pass07_RadianceComposite(constants);
-    Pass08_TemporalAccumulation(constants);
-    Pass09_SpatialFilter(constants);
-    Pass09B_OctIrradiance(constants);  // SH 低通滤波
-    Pass10_FinalGather(constants);
-    Pass11_ScreenSpaceTemporalFilter(constants);  // TSR-style temporal filter
+    { GpuScope scope(m_profiler, m_commandList, "SP 01 ProbePlacement"); Pass01_ProbePlacement(constants); }
+    { GpuScope scope(m_profiler, m_commandList, "SP 02 BRDFPDF"); Pass02_BRDFPDFGeneration(constants); }
+    { GpuScope scope(m_profiler, m_commandList, "SP 04 SampleDirections"); Pass04_GenerateSampleDirections(constants); }
+    { GpuScope scope(m_profiler, m_commandList, "SP 05 MeshSDFTrace"); Pass05_MeshSDFTrace(constants); }
+    { GpuScope scope(m_profiler, m_commandList, "SP 06 VoxelSDFTrace"); Pass06_VoxelSDFTrace(constants); }
+    { GpuScope scope(m_profiler, m_commandList, "SP 07 RadianceComposite"); Pass07_RadianceComposite(constants); }
+    { GpuScope scope(m_profiler, m_commandList, "SP 08 TemporalAccum"); Pass08_TemporalAccumulation(constants); }
+    { GpuScope scope(m_profiler, m_commandList, "SP 09 SpatialFilter"); Pass09_SpatialFilter(constants); }
+    { GpuScope scope(m_profiler, m_commandList, "SP 09B OctIrradiance"); Pass09B_OctIrradiance(constants); }  // SH 低通滤波
+    { GpuScope scope(m_profiler, m_commandList, "SP 10 FinalGather"); Pass10_FinalGather(constants); }
+    { GpuScope scope(m_profiler, m_commandList, "SP 11 ScreenTemporal"); Pass11_ScreenSpaceTemporalFilter(constants); }  // TSR-style temporal filter
     
     CD3DX12_RESOURCE_BARRIER endBarriers[] = {
         CD3DX12_RESOURCE_BARRIER::Transition(m_probeRadiance,
@@ -674,37 +671,8 @@ void ScreenProbeFinalGather::Pass02_BRDFPDFGeneration(const ScreenProbeConstants
 }
 
 //=============================================================================
-// Pass 3: Lighting PDF Generation
-// 输入: ProbeBuffer (t415), PrevScreenRadiance (t418)
-// 输出: LightingPDFOutput (u403)
-//=============================================================================
-void ScreenProbeFinalGather::Pass03_LightingPDFGeneration(const ScreenProbeConstants& c)
-{
-    UNUSED(c);
-    ID3D12PipelineState* pso = GetOrCreatePSO(
-        &m_pso_LightingPDFGeneration,
-        "Data/Shaders/ScreenProbe/LightingPDFGeneration_Debug.hlsl",
-        "main",
-        L"ScreenProbe_LightingPDF"
-    );
-    if (!pso) return;
-    
-    m_commandList->SetPipelineState(pso);
-    uint32_t groupsX = (m_probeGridWidth + 7) / 8;
-    uint32_t groupsY = (m_probeGridHeight + 7) / 8;
-    m_commandList->Dispatch(groupsX, groupsY, 1);
-    
-    D3D12_RESOURCE_BARRIER barrier = {};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    barrier.UAV.pResource = m_lightingPdfBuffer;
-    m_commandList->ResourceBarrier(1, &barrier);
-    
-    //DebuggerPrintf("  [Pass 3] Lighting PDF: %ux%u groups\n", groupsX, groupsY);
-}
-
-//=============================================================================
 // Pass 4: Generate Sample Directions
-// 输入: ProbeBuffer (t415), BRDFPDF (t416), LightingPDF (t417)
+// 输入: ProbeBuffer (t415), BRDFPDF (t416)
 // 输出: SampleDirections (u405)
 //=============================================================================
 void ScreenProbeFinalGather::Pass04_GenerateSampleDirections(const ScreenProbeConstants& c)
@@ -740,7 +708,7 @@ void ScreenProbeFinalGather::Pass05_MeshSDFTrace(const ScreenProbeConstants& c)
     UNUSED(c);
     ID3D12PipelineState* pso = GetOrCreatePSO(
         &m_pso_MeshSDFTrace,
-        "Data/Shaders/ScreenProbe/MeshSDFTrace_Debug.hlsl",
+        "Data/Shaders/ScreenProbe/MeshSDFTrace.hlsl",
         "main",
         L"ScreenProbe_MeshTrace"
     );
