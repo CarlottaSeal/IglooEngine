@@ -546,6 +546,9 @@ const std::vector<uint32_t>& Scene::GetLightsForCard(uint32_t cardID) const
 
 void Scene::OnMeshObjectTransformChanged(uint32_t objectID)
 {
+    // Any mesh change invalidates every cached point-light cube, GI-registered or not
+    m_pointLightShadowGeometryDirty = true;
+
     auto it = m_giRegistry.find(objectID);
     if (it == m_giRegistry.end())
         return;

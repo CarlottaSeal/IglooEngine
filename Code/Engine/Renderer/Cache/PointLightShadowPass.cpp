@@ -344,11 +344,28 @@ void PointLightShadowPass::Execute(ID3D12GraphicsCommandList* cmdList,
     if (m_numActiveShadowLights == 0)
         return;
 
-    // Skip rendering if shadow maps are already up-to-date
-    if (!m_needsRender)
-        return;
+    // Decide per slot whether its cube is out of date: forced (geometry changed), never rendered,
+    // now holding a different light, or the light moved / changed radius since the last render.
+    bool slotNeedsRender[MAX_SHADOW_CASTING_POINT_LIGHTS] = {};
+    bool anySlotNeedsRender = false;
+    for (int lightSlot = 0; lightSlot < m_numActiveShadowLights; lightSlot++)
+    {
+        int generalLightID = m_shadowLightIndices[lightSlot];
+        if (generalLightID < 0 || generalLightID >= (int)scene->m_worldLightPositions.size())
+            continue;
 
-    m_needsRender = false;
+        bool stale = m_forceRenderAll
+            || !m_slotRendered[lightSlot]
+            || m_renderedLightIndices[lightSlot] != generalLightID
+            || m_renderedLightPositions[lightSlot] != scene->m_worldLightPositions[generalLightID]
+            || m_renderedFarPlanes[lightSlot] != m_shadowFarPlanes[lightSlot];
+        slotNeedsRender[lightSlot] = stale;
+        anySlotNeedsRender |= stale;
+    }
+
+    m_forceRenderAll = false;
+    if (!anySlotNeedsRender)
+        return;
 
     // Reset shadow draw counter. Index 0 is reserved for combined constants upload.
     m_shadowDrawCounter = 1;
@@ -395,13 +412,12 @@ void PointLightShadowPass::Execute(ID3D12GraphicsCommandList* cmdList,
     // Bind instance buffer once for all faces
     cmdList->SetGraphicsRootShaderResourceView(30, renderer->GetInstanceBufferGPUAddress());
 
-    // Render each active light's 6 cube faces
+    // Render the 6 cube faces of each out-of-date light; the other cubes keep last frame's depth
     for (int lightSlot = 0; lightSlot < m_numActiveShadowLights; lightSlot++)
     {
-        int generalLightID = m_shadowLightIndices[lightSlot];
-        if (generalLightID < 0) continue;
-        if (generalLightID >= (int)scene->m_worldLightPositions.size()) continue;
+        if (!slotNeedsRender[lightSlot]) continue;
 
+        int generalLightID = m_shadowLightIndices[lightSlot];
         Vec3 lightPos = scene->m_worldLightPositions[generalLightID];
         float farPlane = m_shadowFarPlanes[lightSlot];
 
@@ -410,6 +426,11 @@ void PointLightShadowPass::Execute(ID3D12GraphicsCommandList* cmdList,
             RenderCubeFace(cmdList, lightSlot, face, lightPos, farPlane,
                            shadowCB, sortedObjects, startInstance);
         }
+
+        m_slotRendered[lightSlot] = true;
+        m_renderedLightIndices[lightSlot] = generalLightID;
+        m_renderedLightPositions[lightSlot] = lightPos;
+        m_renderedFarPlanes[lightSlot] = farPlane;
     }
 
     // Transition back to SRV

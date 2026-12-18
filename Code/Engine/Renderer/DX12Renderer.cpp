@@ -4347,14 +4347,16 @@ void DX12Renderer::BeginCardCapturePass()
         return;
     }
 
-	// Mark shadow maps dirty when any point light moved (before Execute so it renders this frame)
-	if (m_giSystem->m_scene->m_pointLightShadowDirty)
+	// A light move needs no flag here: the pass compares each light's position with the one its
+	// cube was rendered at and re-renders only those cubes. A mesh change invalidates every cube.
+	m_giSystem->m_scene->m_pointLightShadowDirty = false;
+	if (m_giSystem->m_scene->m_pointLightShadowGeometryDirty)
 	{
-		m_giSystem->m_scene->m_pointLightShadowDirty = false;
+		m_giSystem->m_scene->m_pointLightShadowGeometryDirty = false;
 		m_pointLightShadowPass->MarkDirty();
 	}
 
-	// Render point light cube shadow maps (renders if dirty, otherwise skips)
+	// Render point light cube shadow maps (only the cubes that are out of date)
 	{
 		GpuScope scope(&m_gpuProfiler, m_commandList, "PointShadow");
 		m_pointLightShadowPass->Execute(m_commandList, m_constantBuffers[k_shadowConstantsSlot],

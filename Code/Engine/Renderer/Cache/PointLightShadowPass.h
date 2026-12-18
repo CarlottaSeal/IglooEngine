@@ -6,6 +6,7 @@
 #include <vector>
 #include "ThirdParty/d3dx12/d3dx12.h"
 #include "Engine/Renderer/RenderCommon.h"
+#include "Engine/Math/Vec3.hpp"
 
 class Scene;
 class ConstantBuffer;
@@ -39,7 +40,8 @@ public:
     // Fill the point light shadow fields into an existing ShadowConstants struct
     void FillShadowConstants(ShadowConstants& outConsts) const;
 
-    void MarkDirty() { m_needsRender = true; }
+    // Re-render every cube next Execute (geometry changed). A moved light is detected per slot.
+    void MarkDirty() { m_forceRenderAll = true; }
 
 private:
     void CreateCubeArrayTexture();
@@ -77,8 +79,15 @@ private:
     // Index 0 is reserved for the combined shadow constants upload.
     int m_shadowDrawCounter = 1;
 
+    // What each slot's cube currently holds, so a static light's cube is not re-rendered
+    // just because another light moved.
+    bool  m_slotRendered[MAX_SHADOW_CASTING_POINT_LIGHTS] = {};
+    int   m_renderedLightIndices[MAX_SHADOW_CASTING_POINT_LIGHTS] = {-1, -1, -1, -1};
+    Vec3  m_renderedLightPositions[MAX_SHADOW_CASTING_POINT_LIGHTS];
+    float m_renderedFarPlanes[MAX_SHADOW_CASTING_POINT_LIGHTS] = {0.f, 0.f, 0.f, 0.f};
+
     bool m_initialized = false;
-    bool m_needsRender = true; // Set true on init and when lights/geometry change
+    bool m_forceRenderAll = true; // Set on init and when geometry changes
 };
 
 #endif // ENGINE_DX12_RENDERER

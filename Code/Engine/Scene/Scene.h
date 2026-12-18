@@ -153,7 +153,8 @@ public:
     Rgba8 m_sunColor = Rgba8(90,90,90,255);
     bool m_sunDirectionDirty = true; // dirty flag for shadow map update
     bool m_pointLightDirty = false;  // dirty flag for point light changes (triggers UpdateDirectLightPass)
-    bool m_pointLightShadowDirty = false; // per-frame: shadow maps must track moving lights
+    bool m_pointLightShadowDirty = false; // per-frame: a point light moved (PointLightShadowPass re-renders only the cubes whose light moved)
+    bool m_pointLightShadowGeometryDirty = true; // a mesh was created or moved: every point-light cube must be re-rendered
     bool m_suppressCaptureDirty = false; // internal: suppress adding to m_dirtyCardIDs during light updates
 
     struct LightCardUpdateJob {
