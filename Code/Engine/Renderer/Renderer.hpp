@@ -28,6 +28,8 @@ class Shader;
 class VertexBuffer;
 class ConstantBuffer;
 class IndexBuffer;
+class StaticMesh;
+class EnvironmentMap;
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -178,6 +180,10 @@ public:
 	uint32_t AppendInstanceData(const Mat44& worldMatrix, const Rgba8& color);
 	void DrawIndexedInstancedBatch(VertexBuffer* vbo, IndexBuffer* ibo,
 		int indexCount, uint32_t startInstance, uint32_t instanceCount);
+	// GBuffer pass: draws each submesh of a pbr="true" mesh with its own PBR material
+	void DrawPBRMeshInstanced(StaticMesh const* mesh, uint32_t startInstance, uint32_t instanceCount);
+	void SetEnvironmentMap(EnvironmentMap const* environment);
+	void DrawEnvironmentBackground();
     void SetShadowConstants(const Mat44& lightViewProjectionMatrix = Mat44());
 	void SetPerFrameConstants(const float time, const int debugInt, const float debugFloat);
 

@@ -3,6 +3,7 @@
 #include <ThirdParty/cgltf/cgltf.h>
 
 #include "Engine/Core/StaticMeshUtils.h"
+#include "Engine/Core/GLTFLoader.h"
 #include "Engine/Core/XmlUtils.hpp"
 #include "Engine/Renderer/IndexBuffer.hpp"
 #include "Engine/Renderer/Shader.hpp"
@@ -51,8 +52,11 @@ StaticMesh::StaticMesh(Renderer* renderer, std::string const& xmlPathNoExtension
         ERROR_AND_DIE("Failed to read mesh path!")
 
     std::string mtlPath = ParseXmlAttribute(*meshElement, "mtllib", "");
-    
-    bool isLoaded = LoadStaticMeshFile(m_verts, m_indices, m_filePath, flipUV, mtlPath);
+    bool usePBR = ParseXmlAttribute(*meshElement, "pbr", false);
+
+    bool isLoaded = usePBR
+        ? LoadGLTFGeometry(m_filePath, flipUV, &m_verts, &m_indices, m_subMeshes)
+        : LoadStaticMeshFile(m_verts, m_indices, m_filePath, flipUV, mtlPath);
     if (!isLoaded)
         ERROR_AND_DIE("Failed to load the mesh!")
 
@@ -117,7 +121,11 @@ StaticMesh::StaticMesh(Renderer* renderer, std::string const& xmlPathNoExtension
     if (!shader.empty())
         m_shader = renderer->CreateOrGetShader(shader.c_str(), VertexType::VERTEX_PCUTBN);
 
-    if (EndsWith(m_filePath, ".glb"))
+    if (usePBR)
+    {
+        LoadPBRMaterials(renderer);
+    }
+    else if (EndsWith(m_filePath, ".glb"))
     {
         // Helper: save the in-memory Image to <stem>_<kind>.png on disk so that
         // downstream tools (e.g. LuminaGI-CudaRef) can load the texture by path.
@@ -254,6 +262,17 @@ StaticMesh::StaticMesh(Renderer* renderer, std::string const& xmlPathNoExtension
 	{
 		GenerateCardTemplates();
 	}
+}
+
+void StaticMesh::LoadPBRMaterials(Renderer* renderer)
+{
+	if (!LoadGLTFMaterials(renderer, m_filePath, m_pbrMaterials))
+		ERROR_AND_DIE(Stringf("Failed to load glTF materials from %s", m_filePath.c_str()))
+
+	// Legacy consumers (batch sorting, exports) see the first submesh's material
+	PBRMaterial const& first = m_pbrMaterials[m_subMeshes[0].m_materialIndex];
+	m_diffuseTexture = first.m_baseColor;
+	m_normalTexture = first.m_normal;
 }
 
 StaticMesh::~StaticMesh()

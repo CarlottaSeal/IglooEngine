@@ -156,6 +156,12 @@
     <ClCompile Include="Core\Rgba8.cpp">
       <Filter>Core</Filter>
     </ClCompile>
+    <ClCompile Include="Core\GLTFLoader.cpp">
+      <Filter>Core</Filter>
+    </ClCompile>
+    <ClCompile Include="Renderer\EnvironmentMap.cpp">
+      <Filter>Renderer</Filter>
+    </ClCompile>
     <ClCompile Include="Core\StaticMesh.cpp">
       <Filter>Core</Filter>
     </ClCompile>
@@ -584,6 +590,12 @@
     <ClInclude Include="Core\Rgba8.hpp">
       <Filter>Core</Filter>
     </ClInclude>
+    <ClInclude Include="Core\GLTFLoader.h">
+      <Filter>Core</Filter>
+    </ClInclude>
+    <ClInclude Include="Renderer\EnvironmentMap.hpp">
+      <Filter>Renderer</Filter>
+    </ClInclude>
     <ClInclude Include="Core\StaticMesh.h">
       <Filter>Core</Filter>
     </ClInclude>
@@ -773,6 +785,9 @@
     <ClInclude Include="Renderer\GI\DefaultGBufferShader.h">
       <Filter>Renderer\GI</Filter>
     </ClInclude>
+    <ClInclude Include="Renderer\GI\PBRGBufferShader.h">
+      <Filter>Renderer\GI</Filter>
+    </ClInclude>
     <ClInclude Include="Renderer\GI\GBufferData.h">
       <Filter>Renderer\GI</Filter>
     </ClInclude>
@@ -795,6 +810,12 @@
       <Filter>Renderer</Filter>
     </ClInclude>
     <ClInclude Include="Renderer\Shader.hpp">
+      <Filter>Renderer</Filter>
+    </ClInclude>
+    <ClInclude Include="Renderer\PBRShaderLibrary.h">
+      <Filter>Renderer</Filter>
+    </ClInclude>
+    <ClInclude Include="Renderer\PBRForwardShader.h">
       <Filter>Renderer</Filter>
     </ClInclude>
     <ClInclude Include="Renderer\ShaderIncludeHandler.h">

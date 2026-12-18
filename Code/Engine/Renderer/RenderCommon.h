@@ -99,6 +99,7 @@ static const int k_cardCaptureConstantsSlot = 10;
 static const int k_cardCaptureModelConstantsSlot = 9;
 static const int k_cardCaptureMaterialConstantsSlot = 8;
 static const int k_compositeConstantsSlot = 12;
+static const int k_pbrMaterialConstantsSlot = 13;
 #endif
 
 struct CameraConstants
@@ -216,6 +217,34 @@ struct MaterialConstants
     int SpecularId = 2;
 
     float EMPTY_PADDING;
+};
+
+// glTF metallic-roughness material, bound at b13 alongside (not instead of) MaterialConstants.
+// Texture ids index the bindless g_textures table; 0 = white, 1 = flat normal.
+struct PBRMaterialConstants
+{
+    int BaseColorId = 0;
+    int NormalId = 1;
+    int MetalRoughId = 0;     // G = roughness, B = metallic
+    int OcclusionId = 0;      // R = occlusion
+
+    float BaseColorFactor[4] = { 1.f, 1.f, 1.f, 1.f };
+
+    float MetallicFactor = 1.f;
+    float RoughnessFactor = 1.f;
+    float NormalScale = 1.f;
+    float OcclusionStrength = 1.f;
+
+    float AlphaCutoff = 0.f;  // 0 = opaque
+    int EmissiveId = 0;
+    // Environment lighting rides along here so the forward pass needs no extra root CBV
+    int EnvRadianceId = -1;   // -1 = no environment map, flat ambient instead
+    float EnvMaxMip = 0.f;
+
+    float EmissiveFactor[3] = {};
+    float EnvIntensity = 1.f;
+
+    float EnvIrradianceSH[9][4] = {};  // already divided by pi, w unused
 };
 
 enum PrimitiveTopology

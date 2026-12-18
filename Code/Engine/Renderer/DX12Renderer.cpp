@@ -16,6 +16,12 @@
 #include "Engine/Renderer/SpriteDefinition.hpp"
 #include "Engine/Renderer/RenderCommon.h"
 #include "Engine/Renderer/GI/DefaultGBufferShader.h"
+#include "Engine/Renderer/GI/PBRGBufferShader.h"
+#include "Engine/Renderer/PBRForwardShader.h"
+#include "Engine/Core/StaticMesh.h"
+#include "Engine/Core/VertexUtils.hpp"
+#include "Engine/Math/AABB3.hpp"
+#include "Engine/Renderer/EnvironmentMap.hpp"
 #include "Engine/Core/DebugRenderSystem.hpp"
 #include "Engine/Core/AutomatedTesting.hpp"
 #include "Engine/Core/Image.hpp"
@@ -43,6 +49,9 @@
 // using Microsoft::WRL::ComPtr;
 
 extern GISystem* g_theGISystem;
+
+// Every per-draw constant buffer is a ring with one entry per draw call in a frame
+static constexpr int MAX_DRAWS_PER_FRAME = 2048;
 
 #ifdef ENGINE_DEBUG_RENDER
 #define DEBUG_TDR(msg) OutputDebugStringA("[TDR] " msg "\n")
@@ -232,7 +241,7 @@ void DX12Renderer::Startup()
 	for (int cbSlot = 0; cbSlot < NUM_CONSTANT_BUFFERS; ++cbSlot)
 	{
 		size_t alignedSize = AlignUp(GetConstantBufferSize(cbSlot), 256);
-		size_t totalBufferSize = alignedSize * 256;
+		size_t totalBufferSize = alignedSize * MAX_DRAWS_PER_FRAME;
     
 		m_constantBuffers[cbSlot] = new ConstantBuffer(totalBufferSize, alignedSize);
 		// 创建一个大buffer
@@ -326,6 +335,8 @@ void DX12Renderer::Startup()
 	// Create the pipeline state, which includes compiling and loading shaders.
 	m_defaultShader = CreateShader("Default", m_shaderSource);
 	m_desiredShader = m_defaultShader;
+	m_pbrForwardShader = CreateShader("PBRForward", (std::string(s_pbrForwardCommonSource) + s_pbrForwardShaderSource).c_str(), VertexType::VERTEX_PCUTBN);
+	m_pbrSkyShader = CreateShader("PBRSky", (std::string(s_pbrForwardCommonSource) + s_pbrSkyShaderSource).c_str(), VertexType::VERTEX_PCU);
 
 	// Create synchronization objects and wait until assets have been uploaded to the GPU.
 	{
@@ -1225,7 +1236,7 @@ D3D12_GPU_VIRTUAL_ADDRESS DX12Renderer::GetInstanceBufferGPUAddress() const
 }
 
 void DX12Renderer::DrawIndexedInstancedBatch(VertexBuffer* vbo, IndexBuffer* ibo,
-	int indexCount, uint32_t startInstance, uint32_t instanceCount)
+	int indexCount, uint32_t startInstance, uint32_t instanceCount, int startIndex)
 {
 	SetGraphicsStatesIfChanged();
 	BindVertexBuffer(vbo);
@@ -1239,8 +1250,165 @@ void DX12Renderer::DrawIndexedInstancedBatch(VertexBuffer* vbo, IndexBuffer* ibo
 	// SV_InstanceID always starts at 0 per draw call
 	m_commandList->SetGraphicsRoot32BitConstant(31, startInstance, 0);
 
-	m_commandList->DrawIndexedInstanced(indexCount, instanceCount, 0, 0, 0);
+	m_commandList->DrawIndexedInstanced(indexCount, instanceCount, startIndex, 0, 0);
 	m_currentDrawIndex++;
+}
+
+static constexpr int MAX_CARD_CAPTURE_DRAWS = MAX_DRAWS_PER_FRAME;
+
+int DX12Renderer::TextureIdOr(Texture const* texture, int fallback)
+{
+	return texture ? texture->m_textureDescIndex : fallback;
+}
+
+void DX12Renderer::SetPBRMaterialConstants(PBRMaterial const& material)
+{
+	PBRMaterialConstants constants;
+	constants.BaseColorId = TextureIdOr(material.m_baseColor, 0);
+	constants.NormalId = TextureIdOr(material.m_normal, 1);
+	constants.MetalRoughId = TextureIdOr(material.m_metalRough, 0);
+	constants.OcclusionId = TextureIdOr(material.m_occlusion, 0);
+	memcpy(constants.BaseColorFactor, material.m_baseColorFactor, sizeof(constants.BaseColorFactor));
+	constants.MetallicFactor = material.m_metallicFactor;
+	constants.RoughnessFactor = material.m_roughnessFactor;
+	constants.NormalScale = material.m_normalScale;
+	constants.OcclusionStrength = material.m_occlusionStrength;
+	constants.AlphaCutoff = material.m_alphaCutoff;
+	constants.EmissiveId = TextureIdOr(material.m_emissive, 0);
+	memcpy(constants.EmissiveFactor, material.m_emissiveFactor, sizeof(constants.EmissiveFactor));
+	SetEnvironmentConstants(constants);
+
+	ConstantBuffer* cb = m_constantBuffers[k_pbrMaterialConstantsSlot];
+	cb->AppendData(&constants, sizeof(PBRMaterialConstants), m_currentDrawIndex);
+	BindConstantBuffer(k_pbrMaterialConstantsSlot, cb);
+}
+
+void DX12Renderer::DrawPBRMeshInstanced(StaticMesh const* mesh, uint32_t startInstance, uint32_t instanceCount)
+{
+	Shader* pbrShader = (m_currentRenderMode == RenderMode::GI) ? m_pbrGBufferShader : m_pbrForwardShader;
+	if (!mesh || !mesh->IsPBR() || !pbrShader)
+		return;
+
+	// Opaque only: under alpha blending the GBuffer's Material.a = 0 PBR tag would blend itself away
+	Shader* prevShader = m_desiredShader;
+	RasterizerMode prevRasterizer = m_desiredRasterizerMode;
+	BlendMode prevBlend = m_desiredBlendMode;
+	m_desiredShader = pbrShader;
+	m_desiredBlendMode = BlendMode::OPAQUE;
+
+	for (SubMesh const& sm : mesh->m_subMeshes)
+	{
+		PBRMaterial const& material = mesh->m_pbrMaterials[sm.m_materialIndex];
+		m_desiredRasterizerMode = material.m_doubleSided ? RasterizerMode::SOLID_CULL_NONE : prevRasterizer;
+		SetPBRMaterialConstants(material);
+		DrawIndexedInstancedBatch(mesh->m_vertexBuffer, mesh->m_indexBuffer,
+			(int)sm.m_indexCount, startInstance, instanceCount, (int)sm.m_indexStart);
+	}
+
+	m_desiredShader = prevShader;
+	m_desiredRasterizerMode = prevRasterizer;
+	m_desiredBlendMode = prevBlend;
+}
+
+void DX12Renderer::SetEnvironmentMap(EnvironmentMap const* environment)
+{
+	m_environment = environment;
+}
+
+void DX12Renderer::SetEnvironmentConstants(PBRMaterialConstants& constants) const
+{
+	if (!m_environment || !m_environment->m_radiance)
+	{
+		constants.EnvRadianceId = -1;
+		return;
+	}
+	constants.EnvRadianceId = m_environment->m_radiance->m_textureDescIndex;
+	constants.EnvMaxMip = (float)(m_environment->m_mipCount - 1);
+	constants.EnvIntensity = m_environment->m_intensity;
+	memcpy(constants.EnvIrradianceSH, m_environment->m_irradianceSH, sizeof(constants.EnvIrradianceSH));
+}
+
+// Call right after BeginCamera, before any opaque geometry
+void DX12Renderer::DrawEnvironmentBackground()
+{
+	if (!m_environment || !m_pbrSkyShader)
+		return;
+
+	PBRMaterialConstants constants;
+	SetEnvironmentConstants(constants);
+	ConstantBuffer* cb = m_constantBuffers[k_pbrMaterialConstantsSlot];
+	cb->AppendData(&constants, sizeof(PBRMaterialConstants), m_currentDrawIndex);
+	BindConstantBuffer(k_pbrMaterialConstantsSlot, cb);
+
+	Shader* prevShader = m_desiredShader;
+	DepthMode prevDepth = m_desiredDepthMode;
+	RasterizerMode prevRasterizer = m_desiredRasterizerMode;
+	m_desiredShader = m_pbrSkyShader;
+	m_desiredDepthMode = DepthMode::DISABLED;
+	m_desiredRasterizerMode = RasterizerMode::SOLID_CULL_NONE;
+
+	// Any size inside the far plane works: depth is off and only the direction is used
+	Vec3 eye = m_currentCam.CameraWorldPosition;
+	std::vector<Vertex_PCU> verts;
+	AddVertsForAABB3D(verts, AABB3(eye - Vec3(10.f, 10.f, 10.f), eye + Vec3(10.f, 10.f, 10.f)), Rgba8::WHITE, AABB2::ZERO_TO_ONE);
+	DrawVertexArray(verts);
+
+	m_desiredShader = prevShader;
+	m_desiredDepthMode = prevDepth;
+	m_desiredRasterizerMode = prevRasterizer;
+}
+
+// Float RGBA with a caller-built mip chain, no vertical flip (unlike CreateTextureFromImage)
+Texture* DX12Renderer::CreateHDRTexture(std::vector<std::vector<float>> const& mipsRGBA, int width, int height, std::string const& name)
+{
+	GUARANTEE_OR_DIE((int)m_loadedTextures.size() < 200, "Cannot create more than 200 textures!");
+
+	Texture* texture = new Texture();
+	texture->m_dimensions = IntVec2(width, height);
+	texture->m_name = name;
+	texture->m_textureDescIndex = (int)m_loadedTextures.size();
+	UINT mipCount = (UINT)mipsRGBA.size();
+
+	D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32G32B32A32_FLOAT, (UINT64)width, (UINT)height, 1, (UINT16)mipCount);
+	D3D12_HEAP_PROPERTIES defaultHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+	HRESULT hr = m_device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+		D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture->m_dx12Texture));
+	GUARANTEE_OR_DIE(SUCCEEDED(hr), "Cannot create HDR texture!");
+	texture->m_dx12Texture->SetName(L"HDRTexture");
+
+	UINT64 uploadSize = GetRequiredIntermediateSize(texture->m_dx12Texture, 0, mipCount);
+	D3D12_HEAP_PROPERTIES uploadHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+	D3D12_RESOURCE_DESC uploadDesc = CD3DX12_RESOURCE_DESC::Buffer(uploadSize);
+	hr = m_device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc,
+		D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&texture->m_textureBufferUploadHeap));
+	GUARANTEE_OR_DIE(SUCCEEDED(hr), "Cannot create HDR texture upload heap!");
+
+	std::vector<D3D12_SUBRESOURCE_DATA> subresources(mipCount);
+	for (UINT m = 0; m < mipCount; ++m)
+	{
+		int mipWidth = (std::max)(width >> m, 1);
+		int mipHeight = (std::max)(height >> m, 1);
+		subresources[m].pData = mipsRGBA[m].data();
+		subresources[m].RowPitch = (LONG_PTR)mipWidth * 4 * sizeof(float);
+		subresources[m].SlicePitch = subresources[m].RowPitch * mipHeight;
+	}
+	UpdateSubresources(m_commandList, texture->m_dx12Texture, texture->m_textureBufferUploadHeap, 0, 0, mipCount, subresources.data());
+
+	CD3DX12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(texture->m_dx12Texture,
+		D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+	m_commandList->ResourceBarrier(1, &barrier);
+
+	CD3DX12_CPU_DESCRIPTOR_HANDLE srvHandle(m_cbvSrvDescHeap->GetCPUDescriptorHandleForHeapStart(),
+		NUM_CONSTANT_BUFFERS + texture->m_textureDescIndex, m_scuDescriptorSize);
+	D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
+	srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srvDesc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+	srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	srvDesc.Texture2D.MipLevels = mipCount;
+	m_device->CreateShaderResourceView(texture->m_dx12Texture, &srvDesc, srvHandle);
+
+	m_loadedTextures.push_back(texture);
+	return texture;
 }
 
 Shader* DX12Renderer::CreateShader(char const* shaderName, VertexType type)
@@ -1276,7 +1444,7 @@ Shader* DX12Renderer::CreateShader(char const* shaderName, char const* shaderSou
 	ID3DBlob* vertexShader;
 	ID3DBlob* pixelShader;
 
-	CompileShaderToByteCode(&vertexShader, "VertexShader", shaderSource, sConfig.m_vertexEntryPoint.c_str(), "vs_5_0");
+	CompileShaderToByteCode(&vertexShader, "VertexShader", shaderSource, sConfig.m_vertexEntryPoint.c_str(), "vs_5_1");
 	CompileShaderToByteCode(&pixelShader, "PixelShader", shaderSource, sConfig.m_pixelEntryPoint.c_str(), "ps_5_1");
 
 	static D3D12_INPUT_ELEMENT_DESC inputElementDescsForPCU[] =
@@ -2103,6 +2271,22 @@ void DX12Renderer::CreateGBufferPassResources()
 
 	GUARANTEE_OR_DIE(m_defaultGBufferShader->m_shaderIndex <= 65535, "Cannot create more than 65535 shaders!");
 	m_loadedShaders.push_back(m_defaultGBufferShader);
+
+	ShaderConfig pbrCfg;
+	pbrCfg.m_name = "PBRGBufferShader";
+	pbrCfg.m_vertexEntryPoint = "GBufferVS";
+	pbrCfg.m_pixelEntryPoint = "PBRGBufferPS";
+	m_pbrGBufferShader = new Shader(pbrCfg);
+
+	std::string pbrSource = std::string(m_gBufferShaderSource) + m_pbrGBufferPSSource;
+	ID3DBlob* pbrPS = nullptr;
+	CompileShaderToByteCode(&pbrPS, "PBRGBufferPS", pbrSource.c_str(), pbrCfg.m_pixelEntryPoint.c_str(), "ps_5_1");
+	vs->AddRef();
+	m_pbrGBufferShader->m_dx12VertexShader = vs;
+	m_pbrGBufferShader->m_dx12PixelShader = pbrPS;
+	m_pbrGBufferShader->m_inputLayoutForVertex = new D3D12_INPUT_LAYOUT_DESC(*m_defaultGBufferShader->m_inputLayoutForVertex);
+	m_pbrGBufferShader->m_shaderIndex = (int)m_loadedShaders.size();
+	m_loadedShaders.push_back(m_pbrGBufferShader);
 }
 
 void DX12Renderer::BeginGBufferPass()
@@ -3608,7 +3792,7 @@ void DX12Renderer::CreateGraphicsRootSignature()
 		// [31] = Instance offset root constant (b21, 1 DWORD, vertex shader only)
 		rootParameters[31].InitAsConstants(1, 21, 0, D3D12_SHADER_VISIBILITY_VERTEX);
         
-		D3D12_STATIC_SAMPLER_DESC samplers[3] = {};
+		D3D12_STATIC_SAMPLER_DESC samplers[4] = {};
 		// Sampler 0: Bilinear Sampler (s0) - 用于 GBuffer 材质采样
 		samplers[0].Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
 		samplers[0].AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;  // 改为 CLAMP，避免边界问题
@@ -3653,12 +3837,19 @@ void DX12Renderer::CreateGraphicsRootSignature()
 		samplers[2].ShaderRegister = 2;  // s2
 		samplers[2].RegisterSpace = 0;
 		samplers[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    
+
+		// Sampler 3: Linear wrap (s3) - glTF materials, whose UVs may tile
+		samplers[3] = samplers[1];
+		samplers[3].AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+		samplers[3].AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+		samplers[3].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+		samplers[3].ShaderRegister = 3;
+
 		CD3DX12_ROOT_SIGNATURE_DESC rsigDesc = {};
 		rsigDesc.Init(
 			_countof(rootParameters),
 			rootParameters,
-			3,  // 3 samplers
+			_countof(samplers),
 			samplers, 
 			rootSignatureFlags
 		);
@@ -4116,6 +4307,17 @@ void DX12Renderer::RenderingCompositePass()
     );
     m_commandList->SetGraphicsRootDescriptorTable(29, pointShadowHandle);
 
+    // [13] + [14] Environment constants and the bindless texture table, read by Engine/PBREnvironment.hlsli
+    PBRMaterialConstants envConstants;
+    SetEnvironmentConstants(envConstants);
+    ConstantBuffer* envCB = m_constantBuffers[k_pbrMaterialConstantsSlot];
+    envCB->AppendData(&envConstants, sizeof(PBRMaterialConstants), m_currentDrawIndex++);
+    BindConstantBuffer(k_pbrMaterialConstantsSlot, envCB);
+    CD3DX12_GPU_DESCRIPTOR_HANDLE textureHandle(
+        m_cbvSrvDescHeap->GetGPUDescriptorHandleForHeapStart(),
+        NUM_CONSTANT_BUFFERS, m_scuDescriptorSize);
+    m_commandList->SetGraphicsRootDescriptorTable(14, textureHandle);
+
     m_commandList->SetPipelineState(m_compositePSO);
     
     m_commandList->RSSetViewports(1, &m_viewport);
@@ -4567,6 +4769,34 @@ void DX12Renderer::DrawObjectsForCardCapture(SurfaceCard* card)
 	m_constantBuffers[k_cardCaptureModelConstantsSlot]->AppendData(&modelConstants, sizeof(ModelConstants), m_currentCaptureIndex); 
 	BindConstantBuffer(k_cardCaptureModelConstantsSlot, m_constantBuffers[k_cardCaptureModelConstantsSlot]);
 	ConstantBuffer* cb = m_constantBuffers[k_cardCaptureMaterialConstantsSlot];
+
+	if (mesh->IsPBR())
+	{
+		// The card capture shader only reads MaterialConstants, so each submesh maps its PBR
+		// textures onto the legacy slots; every draw takes its own constant-buffer entry.
+		BindVertexBuffer(mesh->m_vertexBuffer);
+		BindIndexBuffer(mesh->m_indexBuffer);
+		for (size_t i = 0; i < mesh->m_subMeshes.size(); ++i)
+		{
+			if (i > 0)
+			{
+				if (m_currentCaptureIndex + 1 >= MAX_CARD_CAPTURE_DRAWS)
+					break;
+				++m_currentCaptureIndex;
+			}
+			SubMesh const& sm = mesh->m_subMeshes[i];
+			PBRMaterial const& material = mesh->m_pbrMaterials[sm.m_materialIndex];
+			MaterialConstants materialConstant = {};
+			materialConstant.DiffuseId = TextureIdOr(material.m_baseColor, 0);
+			materialConstant.NormalId = TextureIdOr(material.m_normal, 1);
+			materialConstant.SpecularId = TextureIdOr(material.m_metalRough, 2);
+			cb->AppendData(&materialConstant, sizeof(MaterialConstants), m_currentCaptureIndex);
+			BindConstantBuffer(k_cardCaptureMaterialConstantsSlot, cb);
+			m_commandList->DrawIndexedInstanced(sm.m_indexCount, 1, sm.m_indexStart, 0, 0);
+		}
+		return;
+	}
+
 	MaterialConstants materialConstant = {};
 	if (mesh->m_diffuseTexture)
 		materialConstant.DiffuseId = mesh->m_diffuseTexture->m_textureDescIndex;
@@ -4802,10 +5032,11 @@ void DX12Renderer::CreateCompositeResources()
     #ifdef NDEBUG
     compileFlags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
     #endif
+    ShaderIncludeHandler includeHandler("Data/Shaders");
     HRESULT hr = D3DCompileFromFile(
-        L"Data/Shaders/CompositeShader.hlsl", 
-        nullptr, 
-        D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        L"Data/Shaders/CompositeShader.hlsl",
+        nullptr,
+        &includeHandler,
         "CompositeVS", "vs_5_1", 
         compileFlags, 0, 
         &vsBlob, &error);
@@ -4820,9 +5051,9 @@ void DX12Renderer::CreateCompositeResources()
         return;
     }
     hr = D3DCompileFromFile(
-        L"Data/Shaders/CompositeShader.hlsl", 
-        nullptr, 
-        D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        L"Data/Shaders/CompositeShader.hlsl",
+        nullptr,
+        &includeHandler,
         "CompositePS", "ps_5_1", 
         compileFlags, 0, 
         &psBlob, &error);
@@ -6062,6 +6293,8 @@ size_t DX12Renderer::GetConstantBufferSize(int cbSlot)
 		return sizeof(GeneralLightConstants);
 	if (cbSlot == k_shadowConstantsSlot)
 		return sizeof(ShadowConstants);
+	if (cbSlot == k_pbrMaterialConstantsSlot)
+		return sizeof(PBRMaterialConstants);
 	return 64;
 }
 
