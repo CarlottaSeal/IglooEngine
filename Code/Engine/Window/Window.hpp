@@ -12,6 +12,7 @@ struct WindowConfig
 	InputSystem* m_inputSystem = nullptr;
 	std::string m_windowTitle = "Protogame2D";
 	bool m_isFullscreen = false;
+	IntVec2 m_clientSize = IntVec2(0, 0);	// windowed only; 0 = 90% of the desktop at m_aspectRatio
 };
 
 class Window

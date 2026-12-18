@@ -333,6 +333,11 @@ void Window::CreateOSWindow()
 		{
 			clientWidth = clientHeight * clientAspect;
 		}
+		if (m_config.m_clientSize.x > 0 && m_config.m_clientSize.y > 0)
+		{
+			clientWidth  = (float)m_config.m_clientSize.x;
+			clientHeight = (float)m_config.m_clientSize.y;
+		}
 
 		// Calculate client rect bounds by centering the client area
 		float clientMarginX = 0.5f * (desktopWidth - clientWidth);
