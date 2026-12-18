@@ -1668,19 +1668,23 @@ static VkDescriptorType NNBindingType(uint32_t b)
 void VulkanRTPath::CreateNeuralDenoiser(const char* weightsPath, const char* convInSpv, const char* convMidSpv,
                                         const char* convMidCMSpv, const char* applySpv, const char* temporalSpv)
 {
+    // The file may hold several models back to back (SetNeuralDenoiseModel picks one).
     std::vector<char> weights = LoadFile(weightsPath);
-    GUARANTEE_OR_DIE(weights.size() == (size_t)kNNTotal * 16,
-                     Stringf("VulkanRTPath: %s has %zu bytes, expected %d", weightsPath, weights.size(), kNNTotal * 16));
+    GUARANTEE_OR_DIE(!weights.empty() && weights.size() % ((size_t)kNNTotal * 16) == 0,
+                     Stringf("VulkanRTPath: %s has %zu bytes, expected a multiple of %d", weightsPath, weights.size(), kNNTotal * 16));
+    m_nnModelCount = (uint32_t)(weights.size() / ((size_t)kNNTotal * 16));
+    m_nnModel      = 0;
 
-    // fp16 copy of the three mid layers' [9][32][32] weights, appended to the same
-    // buffer for the cooperative-matrix conv (B operands must be fp16).
+    // fp16 copy of each model's three mid layers' [9][32][32] weights, appended to the
+    // same buffer for the cooperative-matrix conv (B operands must be fp16).
     m_nnMid16Off = (int)(weights.size() / 2);
     {
         const float* src = reinterpret_cast<const float*>(weights.data());
-        std::vector<uint16_t> mid16(3 * 9 * 32 * 32);
-        for (int l = 0; l < 3; ++l)
-            for (int i = 0; i < 9 * 32 * 32; ++i)
-                mid16[l * 9 * 32 * 32 + i] = FloatToHalf(src[(kNNMidW0 + l * kNNMidStride) * 4 + i]);
+        std::vector<uint16_t> mid16(m_nnModelCount * 3 * 9 * 32 * 32);
+        for (uint32_t k = 0; k < m_nnModelCount; ++k)
+            for (int l = 0; l < 3; ++l)
+                for (int i = 0; i < 9 * 32 * 32; ++i)
+                    mid16[(k * 3 + l) * 9 * 32 * 32 + i] = FloatToHalf(src[(k * kNNTotal + kNNMidW0 + l * kNNMidStride) * 4 + i]);
         const char* bytes = reinterpret_cast<const char*>(mid16.data());
         weights.insert(weights.end(), bytes, bytes + mid16.size() * sizeof(uint16_t));
     }
@@ -1917,17 +1921,19 @@ void VulkanRTPath::RunNeuralDenoise(VkCommandBuffer cmd)
                                  0, 1, &between, 0, nullptr, 0, nullptr);
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, m_nnQueries, stamp++);
     };
-    pass(m_nnConvIn, 1, kNNInW, kNNInB, true, 32, 16);  // 2x2 px per invocation
+    const int m   = (int)m_nnModel * kNNTotal;              // vec4s
+    const int m16 = (int)m_nnModel * 3 * 9 * 32 * 32;       // halves
+    pass(m_nnConvIn, 1, m + kNNInW, m + kNNInB, true, 32, 16);  // 2x2 px per invocation
     for (int l = 0; l < 3; ++l)
     {
-        int w = kNNMidW0 + l * kNNMidStride;
+        int w = m + kNNMidW0 + l * kNNMidStride;
         int set = l % 2 == 0 ? 0 : 1;
         if (m_nnUseCoopMat && m_outputWidth % 16 == 0)  // the CM shader stores whole 16-px strips
-            pass(m_nnConvMidCM, set, m_nnMid16Off + l * 9 * 32 * 32, w + 9 * 32 * 8, true, 32, 16);
+            pass(m_nnConvMidCM, set, m_nnMid16Off + m16 + l * 9 * 32 * 32, w + 9 * 32 * 8, true, 32, 16);
         else
             pass(m_nnConvMid, set, w, w + 9 * 32 * 8, true, 32, 16);  // 2x2 px per invocation
     }
-    pass(m_nnApply, 1, kNNOutW, kNNOutB, true);
+    pass(m_nnApply, 1, m + kNNOutW, m + kNNOutB, true);
 
     // A skipped frame (denoiser off, other render path) leaves stale history.
     const bool reset = !m_nnHistValid || m_frameId != m_nnLastFrameId + 1;

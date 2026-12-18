@@ -136,6 +136,8 @@ public:
     float GetTraceMsLast() const { return m_traceMsLast; }
     float GetNeuralDenoiseMsLast() const { return m_nnGpuMsLast; }
     // conv_in, mid1, mid2, mid3, apply, temporal; smoothed like the total.
+    // Which model of a multi-model weights file to run; out-of-range picks the last.
+    void SetNeuralDenoiseModel(uint32_t k) { m_nnModel = m_nnModelCount ? (k < m_nnModelCount ? k : m_nnModelCount - 1) : 0; }
     const float* GetNeuralDenoisePassMs() const { return m_nnPassMs; }
     const float* GetNeuralDenoisePassMsLast() const { return m_nnPassMsLast; }
     uint32_t     GetNeuralDenoiseSamples() const { return m_nnSamples; }
@@ -276,6 +278,8 @@ private:
     VkPipeline            m_nnConvMidCM      = VK_NULL_HANDLE;
     bool                  m_nnUseCoopMat     = true;
     int                   m_nnMid16Off       = 0;  // fp16 mid weights, in halves into m_nnWeights
+    uint32_t              m_nnModelCount     = 0;  // models in the weights file
+    uint32_t              m_nnModel          = 0;
     VkPipeline            m_nnApply          = VK_NULL_HANDLE;
     VkPipeline            m_nnTemporal       = VK_NULL_HANDLE;
     VkBuffer              m_nnHistory        = VK_NULL_HANDLE;  // 2 x (rgb, eye distance, history length) halves per pixel
