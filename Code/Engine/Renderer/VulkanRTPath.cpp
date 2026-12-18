@@ -1119,10 +1119,11 @@ void VulkanRTPath::UpdateCameraVectors(const float eye[3],
 {
     if (!m_cameraUBOMapped) return;
     m_frameId = frameId;
-    union { uint32_t u; float f; } u2f0, u2f1, u2f2;
+    union { uint32_t u; float f; } u2f0, u2f1, u2f2, u2f3;
     u2f0.u = frameId   | 0x40000000u;
     u2f1.u = numLights | 0x40000000u;
     u2f2.u = m_giMode  | 0x40000000u;
+    u2f3.u = m_refMode | 0x40000000u;
 
     // First frame: prev = current (no real history); afterward use cache.
     const float* peye   = m_havePrevCam ? m_prevEye     : eye;
@@ -1137,7 +1138,7 @@ void VulkanRTPath::UpdateCameraVectors(const float eye[3],
         forward[0], forward[1], forward[2], fovTan,
         right[0],   right[1],   right[2],   0.f,
         up[0],      up[1],      up[2],      0.f,
-        u2f0.f,     u2f1.f,     u2f2.f,     0.f,
+        u2f0.f,     u2f1.f,     u2f2.f,     u2f3.f,
         peye[0],    peye[1],    peye[2],    pAspect,
         pfwd[0],    pfwd[1],    pfwd[2],    pFovTan,
         prgt[0],    prgt[1],    prgt[2],    0.f,

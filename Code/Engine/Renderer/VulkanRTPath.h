@@ -95,6 +95,9 @@ public:
     // 8 floats per light: vec4(pos.xyz, intensity), vec4(color.rgb, _pad).
     void SetLights(const float* lightData, uint32_t numLights);
     void SetGIMode(uint32_t mode) { m_giMode = mode; }
+    // Ground-truth shading for bias measurement: 0 off, 1 all lights + sky term, 2 also one-bounce GI,
+    // 3 normal shading without the firefly clamp.
+    void SetReferenceMode(uint32_t mode) { m_refMode = mode; }
 
     void RecreateOutput(uint32_t width, uint32_t height);
 
@@ -289,6 +292,7 @@ private:
     bool                  m_nnHistValid      = false;
     uint32_t              m_frameId          = 0;  // from UpdateCameraVectors
     uint32_t              m_giMode           = 0;  // camera UBO misc.z
+    uint32_t              m_refMode          = 0;  // camera UBO misc.w
     VkDescriptorPool      m_nnDescPool       = VK_NULL_HANDLE;
     VkDescriptorSet       m_nnSet[2]         = {};
     VkBuffer              m_nnAct[2]         = {};
